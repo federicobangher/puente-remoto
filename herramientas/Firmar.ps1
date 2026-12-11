@@ -15,7 +15,7 @@
 
 .EXAMPLE
     Firmar.cmd                      la última versión publicada
-    Firmar.cmd -Version 2.3.0
+    Firmar.cmd -Version 2.4.0
     Firmar.cmd -Respaldo E:\        guarda (otra vez) el respaldo de la clave en E:\
 
     Herramienta creada por Federico Bangher

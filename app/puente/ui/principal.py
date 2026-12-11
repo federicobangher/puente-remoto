@@ -57,8 +57,10 @@ class App:
         self._buscando = False
         self._actualizando = False
         self._version_avisada = None
+        self._archivo_instancia = plataforma.registrar_instancia()
         self.servicio = Servicio(self.cfg, self.identidad, self)
         self.puede_elevar = puede_elevar()
+        self._reparar_tareas()
         self._cargar_traspaso()
         self._construir()
         self.root.protocol("WM_DELETE_WINDOW", self.cerrar_ventana)
@@ -423,12 +425,18 @@ class App:
                                          command=self.reintentar_red)
         self.btn_admin = ttk.Button(acciones, text="Reiniciar como administrador", style="Chico.TButton",
                                     command=self.reiniciar_como_admin)
+        acciones2 = ttk.Frame(izq, style="Tarjeta.TFrame")
+        acciones2.pack(fill="x", pady=(4, 0))
+        self.btn_cerrar_otro = ttk.Button(acciones2, text="Cerrar el programa que ocupa el puerto",
+                                          style="Chico.TButton", command=self.cerrar_programa_del_puerto)
 
     @staticmethod
     def _linea_estado(padre):
         lbl = tk.Label(padre, text="", bg=T.TARJETA, fg=T.TENUE, font=(T.FUENTE, 9),
                        anchor="w", justify="left", wraplength=380)
         lbl.pack(fill="x", pady=1)
+        # el texto se acomoda al ancho real (que nunca quede cortado)
+        lbl.bind("<Configure>", lambda e: lbl.configure(wraplength=max(120, e.width - 6)))
         return lbl
 
     def _tarjeta_otro(self, padre):
@@ -559,6 +567,11 @@ class App:
             self.lbl_admin.configure(text="●  Abierto como administrador" if plataforma.ES_WINDOWS else "",
                                      fg=T.VERDE)
             self.btn_admin.pack_forget()
+        if self.servicio.puerto_ocupado_por and not self.servicio.escucha:
+            if not self.btn_cerrar_otro.winfo_ismapped():
+                self.btn_cerrar_otro.pack(side="left", padx=(0, 6))
+        else:
+            self.btn_cerrar_otro.pack_forget()
         hay_error = (self.cfg["escucha_lan"] and not self.servicio.escucha) or estado == "error"
         if hay_error and not self.btn_reintentar.winfo_ismapped():
             self.btn_reintentar.pack(side="left", padx=(0, 6), before=self.btn_admin
@@ -567,6 +580,41 @@ class App:
             self.btn_reintentar.pack_forget()
             self.btn_reintentar.state(["!disabled"])
             self.btn_reintentar.configure(text="⟳  Reintentar conexión")
+
+    def cerrar_programa_del_puerto(self):
+        datos = self.servicio.puerto_ocupado_por
+        if not datos:
+            return
+        pid, nombre, propia = datos
+        texto = (f"Hay otra copia de Puente Remoto abierta (PID {pid}) ocupando el puerto. ¿Cerrarla?"
+                 if propia else
+                 f"El puerto lo ocupa «{nombre}» (PID {pid}).\n\nSi no sabés qué programa es, mejor "
+                 "cerralo vos o reiniciá la PC. ¿Cerrarlo igual?")
+        if not messagebox.askyesno(NOMBRE, texto, icon="warning", default="yes" if propia else "no",
+                                   parent=self.root):
+            return
+        registro.auditar("programa_del_puerto_cerrado", pid=pid, programa=nombre, puente_remoto=propia)
+        if not plataforma.cerrar_proceso(pid):
+            messagebox.showerror(NOMBRE, f"No se pudo cerrar «{nombre}» (PID {pid}). Cerralo desde el "
+                                         "Administrador de tareas o reiniciá la PC.", parent=self.root)
+            return
+        self.reintentar_red()
+
+    def _reparar_tareas(self):
+        """Instalado y abierto como administrador: si faltan las tareas para abrir
+        siempre como administrador, se vuelven a crear."""
+        if not (plataforma.ES_WINDOWS and plataforma.es_administrador()
+                and actualizacion.modo_de_ejecucion() == "instalado"):
+            return
+
+        def trabajo():
+            try:
+                if not plataforma.tarea_existe(plataforma.TAREA):
+                    plataforma.instalar_tareas(inicio=plataforma.inicio_con_windows())
+                    log.info("Tareas para abrir como administrador recreadas")
+            except Exception:
+                log.warning("No se pudieron revisar las tareas programadas", exc_info=True)
+        threading.Thread(target=trabajo, daemon=True, name="tareas").start()
 
     def reintentar_red(self):
         self.btn_reintentar.state(["disabled"])
@@ -847,7 +895,8 @@ class App:
         if not eqs:
             self.lista_red.insert("end", "  No hay equipos con Puente Remoto abierto en tu red")
         for e in eqs:
-            self.lista_red.insert("end", f"  {e['nombre']}  ·  {formatear_id(str(e['id']))}  ·  {e['ip']}")
+            nota = "   (no recibe conexiones)" if e.get("escucha") is False else ""
+            self.lista_red.insert("end", f"  {e['nombre']}  ·  {formatear_id(str(e['id']))}  ·  {e['ip']}{nota}")
 
     def _elegir_red(self, ev):
         sel = self.lista_red.curselection()
@@ -880,6 +929,10 @@ class App:
         self.servicio.detener()
         self._guardar_cfg()
         registro.auditar("salida_app")
+        try:
+            os.remove(self._archivo_instancia)
+        except OSError:
+            pass
         self.root.destroy()
 
     def ejecutar(self):
@@ -987,24 +1040,36 @@ def _kernel32():
     return k, ctypes
 
 
-def una_sola_instancia(avisar_a_la_otra=True) -> bool:
-    """True si es la primera instancia. Si ya hay una abierta, le pide que
-    muestre su ventana (por ejemplo, al hacer doble clic en el acceso directo)."""
+def una_sola_instancia(avisar_a_la_otra=True) -> str:
+    """'primera', 'avisada' (ya había otra y se le pidió que se muestre) o
+    'sin_aviso' (hay otra, abierta como administrador, a la que esta copia sin
+    permisos no puede avisarle)."""
     if not plataforma.ES_WINDOWS:
-        return True
+        return "primera"
     k, ctypes = _kernel32()
     mutex = k.CreateMutexW(None, False, "Local\\PuenteRemotoFB2")
-    if ctypes.get_last_error() != 183:
+    error = ctypes.get_last_error()
+    if mutex and error != 183:
         una_sola_instancia._mutex = mutex
-        return True
+        return "primera"
     if mutex:
         k.CloseHandle(mutex)
-    if avisar_a_la_otra:
-        evento = k.OpenEventW(0x0002, False, EVENTO_MOSTRAR)        # EVENT_MODIFY_STATE
-        if evento:
-            k.SetEvent(evento)
-            k.CloseHandle(evento)
-    return False
+    if not avisar_a_la_otra:
+        return "sin_aviso"
+    evento = k.OpenEventW(0x0002, False, EVENTO_MOSTRAR)        # EVENT_MODIFY_STATE
+    if evento:
+        k.SetEvent(evento)
+        k.CloseHandle(evento)
+        return "avisada"
+    return "sin_aviso"          # error 5: la otra copia es de administrador
+
+
+def liberar_instancia():
+    mutex = getattr(una_sola_instancia, "_mutex", None)
+    if mutex and plataforma.ES_WINDOWS:
+        k, _ = _kernel32()
+        k.CloseHandle(mutex)
+        una_sola_instancia._mutex = None
 
 
 def _escuchar_pedidos_de_mostrar(app):
@@ -1023,17 +1088,39 @@ def _escuchar_pedidos_de_mostrar(app):
 
 
 def main():
-    if "--elevado" in sys.argv:
+    argv = sys.argv
+    if "--instalar-tareas" in argv:                     # lo usa el instalador (como administrador)
+        sys.exit(0 if plataforma.instalar_tareas(inicio="--inicio" in argv) else 1)
+    if "--quitar-tareas" in argv:                       # lo usa el desinstalador
+        plataforma.quitar_tareas()
+        sys.exit(0)
+    minimizado = "--minimizado" in argv
+    sin_relanzar = any(g in argv for g in plataforma.GUARDAS_ELEVACION)
+    if "--elevado" in argv:
         # reinicio como administrador: esperar a que cierre la copia anterior
         fin = time.monotonic() + 20
-        while not una_sola_instancia(avisar_a_la_otra=False):
+        while una_sola_instancia(avisar_a_la_otra=False) != "primera":
             if time.monotonic() > fin:
                 return
             time.sleep(0.4)
-    elif not una_sola_instancia():
-        return
+    else:
+        estado = una_sola_instancia()
+        if estado == "avisada":
+            return
+        if estado == "sin_aviso":
+            # hay otra copia abierta como administrador: se le avisa por la tarea
+            if not sin_relanzar:
+                plataforma.abrir_como_administrador(minimizado)
+            return
+        if not sin_relanzar:
+            # siempre como administrador (acceso total): se reabre por la tarea, sin preguntar
+            liberar_instancia()
+            if plataforma.abrir_como_administrador(minimizado):
+                return
+            if una_sola_instancia() != "primera":
+                return
     try:
-        app = App(minimizado="--minimizado" in sys.argv)
+        app = App(minimizado=minimizado)
         _escuchar_pedidos_de_mostrar(app)
         app.ejecutar()
     except Exception:

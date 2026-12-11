@@ -8,7 +8,7 @@ from . import protocolo as P
 from .anfitrion import SesionAnfitrion
 from .config import nueva_password_temporal
 from .pantalla import Captura
-from .plataforma import proceso_en_puerto
+from .plataforma import es_otra_instancia, proceso_en_puerto
 from .red import ClienteRelay, EscuchaDirecta, RespondedorLAN
 from .registro import auditar
 
@@ -35,6 +35,7 @@ class Servicio:
         self._reserva = None
         self._generacion = 0
         self.reconexion = None          # sesión cortada que puede volver sin preguntar
+        self.puerto_ocupado_por = None  # (pid, nombre, es_puente_remoto) si otro programa tiene el puerto
         self._fallos = []
         self._lock = threading.Lock()
         self.estado_lan = ""
@@ -71,7 +72,8 @@ class Servicio:
                                  daemon=True, name="reintento-lan").start()
             try:
                 self.busqueda = RespondedorLAN(lambda: {"id": self.cfg["id"], "nombre": self.cfg["nombre"],
-                                                        "puerto": int(self.cfg["puerto"])})
+                                                        "puerto": int(self.cfg["puerto"]),
+                                                        "escucha": self.escucha is not None})
                 self.busqueda.start()
             except OSError:
                 log.warning("Puerto de búsqueda UDP ocupado", exc_info=True)
@@ -91,12 +93,21 @@ class Servicio:
             self.escucha = EscuchaDirecta(puerto, self._entrante)
             self.escucha.start()
             self.estado_lan = f"Escuchando en el puerto {puerto}"
+            self.puerto_ocupado_por = None
             return True
         except OSError as e:
             self.escucha = None
+            self.puerto_ocupado_por = None
             quien = proceso_en_puerto(puerto)
             if quien and quien[0] == "escuchando":
-                self.estado_lan = f"El puerto {puerto} lo está usando otro programa: {quien[1]}"
+                propia = es_otra_instancia(quien[2]) or str(quien[1]).lower() == "puenteremoto.exe"
+                self.puerto_ocupado_por = (quien[2], quien[1], propia)
+                if propia:
+                    self.estado_lan = (f"Hay otra copia de Puente Remoto abierta (PID {quien[2]}) "
+                                       f"que ocupa el puerto {puerto}")
+                else:
+                    self.estado_lan = (f"El puerto {puerto} lo está usando otro programa: "
+                                       f"{quien[1]} (PID {quien[2]})")
             elif quien:
                 self.estado_lan = f"El puerto {puerto} se está liberando; reintento solo…"
             else:
@@ -157,7 +168,7 @@ class Servicio:
                                                      "Esperá 5 minutos."}))
             except (OSError, P.ErrorProtocolo):
                 pass
-            canal.cerrar()
+            canal.cerrar_suave()
             return
         SesionAnfitrion(canal, origen, self, entrada=self.entrada,
                         fabrica_captura=self.fabrica_captura).ejecutar()

@@ -257,6 +257,22 @@ class Canal:
             raise ErrorProtocolo("Respuesta inesperada del otro equipo")
         return cargar_json(datos)
 
+    def cerrar_suave(self, espera: float = 1.5):
+        """Cierre ordenado: avisa el fin y descarta lo que quede por leer, así el
+        otro lado recibe el último mensaje (por ejemplo «Contraseña incorrecta»)
+        en lugar de un corte de golpe (WinError 10054)."""
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+            self.sock.settimeout(0.5)
+            import time as _t
+            fin = _t.monotonic() + espera
+            while _t.monotonic() < fin:
+                if not self.sock.recv(65536):
+                    break
+        except (OSError, ValueError):
+            pass
+        self.cerrar()
+
     def cerrar(self):
         self.cerrado = True
         for accion in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.sock.close):

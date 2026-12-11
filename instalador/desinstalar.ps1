@@ -38,6 +38,9 @@ Write-Host 'Borrando accesos directos...'
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'Puente Remoto') -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Puente Remoto.lnk') -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'PuenteRemoto' -ErrorAction SilentlyContinue
+foreach ($t in @('Puente Remoto', 'Puente Remoto (segundo plano)', 'Puente Remoto (inicio con Windows)')) {
+    & schtasks.exe /Delete /TN $t /F 2>$null | Out-Null
+}
 
 if ($esAdmin) {
     Write-Host 'Borrando reglas del firewall...'

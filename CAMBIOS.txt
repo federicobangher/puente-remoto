@@ -1,6 +1,31 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.4.0  (diciembre 2026) - Siempre como administrador y error 10054 resuelto
+  - Siempre como administrador (acceso total): el instalador crea tareas
+    programadas con "máximos privilegios" y el programa se abre siempre así,
+    sin que Windows pregunte cada vez. Ya no se pierde el control con
+    instaladores ni programas de administrador. "Iniciar con Windows" también
+    arranca como administrador. Si faltan las tareas, el programa las repara.
+  - Corregido "[WinError 10054] Se ha forzado la interrupción de una conexión":
+    abrir el programa común con otra copia abierta como administrador creaba
+    una SEGUNDA copia, que quedaba sin puerto y se anunciaba igual en la red.
+    Ahora se detecta la copia existente (aunque sea de administrador) y se
+    muestra esa.
+  - Un equipo que no puede recibir conexiones ya no se anuncia como
+    disponible: en "En mi red" aparece "(no recibe conexiones)" y al
+    conectarse lo explica en lugar de dar un error técnico.
+  - Si el puerto 7070 lo ocupa otra copia de Puente Remoto (u otro programa),
+    lo dice con su nombre y PID y aparece el botón "Cerrar el programa que
+    ocupa el puerto".
+  - Rechazos con cierre ordenado: el otro equipo recibe el motivo
+    (contraseña incorrecta, rechazado, ocupado) en vez de un corte de golpe.
+  - Errores de conexión en castellano y con la causa probable (copia vieja,
+    antivirus/firewall como Avast, versiones distintas).
+  - El texto de estado se acomoda al ancho de la ventana (no queda cortado).
+  - 88 pruebas automáticas (antes 78); en Windows real se crean, prueban y
+    borran las tareas de administrador.
+
 2.3.0  (diciembre 2026) - GitHub, actualización y desinstalación
   - El proyecto se publica en GitHub (federicobangher/puente-remoto): cada
     versión que llega a main la prueba GitHub en Linux y en Windows real, arma

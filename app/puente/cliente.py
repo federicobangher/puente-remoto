@@ -30,8 +30,12 @@ def abrir_conexion(destino: str, cfg, avisar=lambda texto: None):
         if id_dest == cfg["id"]:
             raise P.ErrorProtocolo("Ese es el ID de este mismo equipo")
         avisar("Buscando en la red local…")
+        sin_puerto = False
         for eq in buscar_equipos(0.8):
             if str(eq.get("id")) == id_dest:
+                if eq.get("escucha") is False:
+                    sin_puerto = True          # está en la red pero no puede recibir conexiones
+                    break
                 try:
                     avisar(f"Conectando a {eq['ip']}…")
                     return conectar_directo(eq["ip"], int(eq["puerto"])), id_dest
@@ -43,6 +47,11 @@ def abrir_conexion(destino: str, cfg, avisar=lambda texto: None):
                 return conectar_por_relay(cfg, id_dest), id_dest
             except OSError:
                 raise P.ErrorProtocolo("No se pudo contactar al servidor intermediario")
+        if sin_puerto:
+            raise P.ErrorProtocolo("Ese equipo está en tu red, pero no puede recibir conexiones: su puerto "
+                                   "7070 lo ocupa otro programa (puede ser otra copia de Puente Remoto).\n"
+                                   "En ese equipo tocá «Reintentar conexión» o «Cerrar el programa que "
+                                   "ocupa el puerto».")
         raise P.ErrorProtocolo("No se encontró ese ID en la red local.\n"
                                "Para conectarte por internet configurá el servidor intermediario.")
     host, puerto = separar_host_puerto(destino, 7070)
@@ -51,6 +60,9 @@ def abrir_conexion(destino: str, cfg, avisar=lambda texto: None):
         return conectar_directo(host, puerto), ""
     except socket.timeout:
         raise P.ErrorProtocolo(f"{host} no respondió. ¿Está abierto Puente Remoto allá?")
+    except ConnectionRefusedError:
+        raise P.ErrorProtocolo(f"{host} no está aceptando conexiones en el puerto {puerto}: Puente Remoto "
+                               "está cerrado allá o su puerto lo ocupa otro programa.")
     except OSError as e:
         raise P.ErrorProtocolo(f"No se pudo conectar a {host}:{puerto}\n({e.strerror or e})")
 
@@ -83,6 +95,12 @@ def conectar(destino: str, password: str, cfg, conocidos: EquiposConocidos,
         auditar("conexion_saliente", destino=destino, resultado="error", motivo=str(e)[:200])
         if isinstance(e, socket.timeout):
             raise P.ErrorProtocolo("El otro equipo no respondió a tiempo")
+        if isinstance(e, (ConnectionResetError, ConnectionAbortedError)):
+            raise P.ErrorProtocolo(
+                "El otro equipo cortó la conexión de golpe. Suele ser por una de estas causas:\n"
+                "• allá el puerto 7070 lo ocupa otro programa (por ejemplo una copia vieja de Puente Remoto);\n"
+                "• un antivirus o firewall (por ejemplo Avast) bloquea la conexión;\n"
+                "• los dos equipos tienen versiones distintas de Puente Remoto.")
         if isinstance(e, P.ConexionCerrada):
             raise P.ErrorProtocolo("El otro equipo cerró la conexión")
         if isinstance(e, P.ErrorProtocolo):

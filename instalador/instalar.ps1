@@ -8,7 +8,7 @@
 param([switch]$Silencioso, [switch]$Abrir, [switch]$Minimizado)
 
 $ErrorActionPreference = 'Continue'
-$version = '2.3.0'
+$version = '2.4.0'
 $raiz = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $destino = Join-Path $env:LOCALAPPDATA 'Programs\PuenteRemoto'
 $registroInst = Join-Path $env:TEMP 'PuenteRemoto_instalacion.log'
@@ -242,12 +242,34 @@ $accesoMenu = Join-Path $carpetaMenu 'Puente Remoto.lnk'
 Crear-Acceso $accesoMenu $pyw "`"$destino\app\puente_remoto.py`"" 'Puente Remoto - control remoto seguro'
 Crear-Acceso (Join-Path $carpetaMenu 'Desinstalar Puente Remoto.lnk') "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -ExecutionPolicy Bypass -File `"$destino\desinstalar.ps1`"" 'Desinstalar Puente Remoto'
 Crear-Acceso (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Puente Remoto.lnk') $pyw "`"$destino\app\puente_remoto.py`"" 'Puente Remoto - control remoto seguro'
-# si estaba configurado "Iniciar con Windows", se actualiza el comando
+Bien 'Menú Inicio y Escritorio'
+
+# ---------------------------------------------------------------- siempre como administrador
+# Tareas programadas con "máximos privilegios": el programa se abre siempre como
+# administrador (acceso total, también sobre ventanas de administrador) sin que
+# Windows pregunte cada vez.
+Paso 'Configurando para que abra siempre como administrador...'
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-if (Get-ItemProperty -Path $run -Name 'PuenteRemoto' -ErrorAction SilentlyContinue) {
+$conWindows = [bool](Get-ItemProperty -Path $run -Name 'PuenteRemoto' -ErrorAction SilentlyContinue)
+$tareaInicio = Get-ScheduledTask -TaskName 'Puente Remoto (inicio con Windows)' -ErrorAction SilentlyContinue
+if ($tareaInicio -and $tareaInicio.Settings.Enabled) { $conWindows = $true }
+$tareasOk = $false
+if ($esAdmin) {
+    $argsTareas = @("$destino\app\puente_remoto.py", '--instalar-tareas')
+    if ($conWindows) { $argsTareas += '--inicio' }
+    & $vpy @argsTareas 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $tareasOk = $true
+        Bien 'Listo: abre como administrador sin preguntar'
+    } else {
+        Aviso 'No se pudieron crear las tareas; Windows va a pedir permiso al abrir el programa.'
+    }
+} else {
+    Aviso 'Sin permisos de administrador: Windows va a pedir permiso cada vez que se abra el programa.'
+}
+if (-not $tareasOk -and $conWindows) {
     Set-ItemProperty -Path $run -Name 'PuenteRemoto' -Value "`"$pyw`" `"$destino\app\puente_remoto.py`" --minimizado"
 }
-Bien 'Menú Inicio y Escritorio'
 
 # ---------------------------------------------------------------- firewall y política
 Paso 'Configurando el Firewall de Windows...'
@@ -292,8 +314,11 @@ Write-Host "   Puente Remoto $version quedó instalado." -ForegroundColor Green
 Write-Host '============================================' -ForegroundColor Red
 try { Stop-Transcript | Out-Null } catch { }
 if (-not $Silencioso -or $Abrir) {
-    if ($esAdmin) {
-        # se abre como usuario normal (no como administrador)
+    $tarea = if ($Minimizado) { 'Puente Remoto (segundo plano)' } else { 'Puente Remoto' }
+    if ($tareasOk) {
+        # se abre como administrador por la tarea programada
+        & schtasks.exe /Run /TN $tarea | Out-Null
+    } elseif ($esAdmin) {
         Start-Process explorer.exe -ArgumentList "`"$accesoMenu`""
     } else {
         $argumentos = "`"$destino\app\puente_remoto.py`""

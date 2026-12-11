@@ -108,7 +108,15 @@ def p_puerto():
     if not app.btn_admin.winfo_ismapped():
         falla("no aparece el botón Reiniciar como administrador")
     print("estado LAN:", app.lbl_lan.cget("text"))
+    app.servicio.puerto_ocupado_por = (99999, "PuenteRemoto.exe", True)
+    app.refrescar_estado()
+    app.root.update_idletasks()
+    if not app.btn_cerrar_otro.winfo_ismapped():
+        falla("no aparece el botón para cerrar el programa que ocupa el puerto")
+    if int(app.lbl_lan.cget("wraplength")) > app.lbl_lan.winfo_width():
+        falla("el texto del estado puede quedar cortado")
     captura("0_puerto_ocupado")
+    app.servicio.puerto_ocupado_por = None
     ocupante.close()
     app.reintentar_red()
     esperar(lambda: app.servicio.escucha is not None and not app.btn_reintentar.winfo_ismapped(),

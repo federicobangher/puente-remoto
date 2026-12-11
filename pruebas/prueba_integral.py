@@ -276,6 +276,132 @@ def prueba_actualizacion():
         servidor.shutdown()
 
 
+def prueba_version_24(srv):
+    cfg_a = srv.cfg
+    print("J) Errores de conexión claros, copias duplicadas y tareas de administrador")
+    import struct
+    import xml.etree.ElementTree as ET
+
+    from puente import plataforma
+    conocidos = EquiposConocidos(os.path.join(TMP, "conocidos_j.json"))
+    cfg_v = nueva_cfg("visor_j")
+
+    # 1) el otro lado corta de golpe (WinError 10054 en Windows) -> mensaje claro
+    srv_rst = socket.socket()
+    srv_rst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_rst.bind(("127.0.0.1", 17095))
+    srv_rst.listen(2)
+
+    def cortar():
+        c, _ = srv_rst.accept()
+        c.recv(100)
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        c.close()                                  # RST
+    threading.Thread(target=cortar, daemon=True).start()
+    try:
+        cliente.conectar("127.0.0.1:17095", "abcd-efgh", cfg_v, conocidos)
+        ok(False, "corte de golpe")
+    except P.ErrorProtocolo as e:
+        ok("cortó la conexión de golpe" in str(e) and "Avast" in str(e), "corte de golpe explicado en castellano")
+    srv_rst.close()
+
+    # 2) puerto cerrado -> mensaje claro
+    try:
+        cliente.conectar("127.0.0.1:17096", "abcd-efgh", cfg_v, conocidos)
+        ok(False, "puerto cerrado")
+    except P.ErrorProtocolo as e:
+        ok("no está aceptando conexiones" in str(e), "puerto cerrado explicado")
+
+    # 3) equipo encontrado en la red pero sin poder recibir conexiones
+    original = cliente.buscar_equipos
+    cliente.buscar_equipos = lambda espera: [{"id": "111222333", "nombre": "PC", "puerto": 7070,
+                                              "ip": "127.0.0.1", "escucha": False}]
+    try:
+        cliente.conectar("111 222 333", "abcd-efgh", cfg_v, conocidos)
+        ok(False, "equipo sin escucha")
+    except P.ErrorProtocolo as e:
+        ok("no puede recibir conexiones" in str(e), "equipo que no escucha: avisa en vez de conectarse a otro programa")
+    finally:
+        cliente.buscar_equipos = original
+    cfg_a["escucha_lan"] = True
+    srv.reiniciar_red()
+    esperar(lambda: srv.escucha is not None)
+    eqs = buscar_equipos(0.8, destinos=["127.0.0.1"])
+    propio = [e for e in eqs if e["id"] == cfg_a["id"]]
+    ok(propio and propio[0].get("escucha") is True, "la búsqueda informa si el equipo recibe conexiones")
+
+    # 4) rechazo con cierre ordenado: el visor recibe el motivo aunque haya mandado datos de más
+    a, b = socket.socketpair()
+    ca = P.Canal(a)
+    b.settimeout(5)
+    try:
+        b.send(b"x" * 60000)                       # datos sin leer del otro lado
+    except OSError:
+        pass
+    hilo = threading.Thread(target=ca.cerrar_suave, args=(1.0,), daemon=True)
+    hilo.start()
+    recibido = b""
+    b.settimeout(3)
+    try:
+        while True:
+            t = b.recv(65536)
+            if not t:
+                break
+            recibido += t
+        limpio = True
+    except OSError:
+        limpio = False
+    hilo.join(3)
+    b.close()
+    ok(limpio and not hilo.is_alive(), "cierre ordenado sin corte de golpe")
+
+    # 5) tareas programadas: XML válido aun con caracteres raros en la ruta
+    xml = plataforma._xml_tarea(r"C:\Users\Fede & Co\venv\pythonw.exe", '"C:\\a<b>\\p.py" --desde-tarea',
+                                r"C:\Users\Fede & Co", "PC\\Fede", True, False)
+    try:
+        raiz = ET.fromstring(xml.split("?>", 1)[1])
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        nivel = raiz.find(".//t:RunLevel", ns).text
+        comando = raiz.find(".//t:Command", ns).text
+        habil = raiz.find("./t:Settings/t:Enabled", ns).text
+        ok(nivel == "HighestAvailable" and "Fede & Co" in comando and habil == "false"
+           and raiz.find(".//t:LogonTrigger", ns) is not None, "tarea de administrador bien armada")
+    except Exception as e:
+        ok(False, f"XML de tarea: {e}")
+    if not plataforma.ES_WINDOWS:
+        ok(not plataforma.abrir_como_administrador(False) and not plataforma.instalar_tareas(),
+           "fuera de Windows no intenta elevar")
+    elif plataforma.es_administrador():
+        # en Windows (como administrador) se crean de verdad, se prueban y se borran
+        try:
+            creadas = plataforma.instalar_tareas(inicio=False)
+            ok(creadas and plataforma.tarea_existe(plataforma.TAREA)
+               and plataforma.tarea_existe(plataforma.TAREA_SEGUNDO_PLANO)
+               and not plataforma.inicio_con_windows(), "tareas de administrador creadas")
+            plataforma.fijar_inicio_con_windows(True)
+            ok(plataforma.inicio_con_windows(), "«Iniciar con Windows» activa la tarea")
+            plataforma.fijar_inicio_con_windows(False)
+            ok(not plataforma.inicio_con_windows(), "«Iniciar con Windows» la desactiva")
+        finally:
+            plataforma.quitar_tareas()
+        ok(not plataforma.tarea_existe(plataforma.TAREA), "tareas borradas al desinstalar")
+    ok(all(g.startswith("--") for g in plataforma.GUARDAS_ELEVACION) and "--desde-tarea" in plataforma.GUARDAS_ELEVACION,
+       "guarda contra bucles de reinicio")
+
+    # 6) copias del programa registradas (para ofrecer cerrar la que ocupa el puerto)
+    os.environ["PUENTE_DATOS"] = os.path.join(TMP, "datos_j")
+    try:
+        ruta = plataforma.registrar_instancia()
+        hijo = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        open(os.path.join(plataforma.carpeta_instancias(), f"{hijo.pid}.pid"), "w").close()
+        ok(plataforma.es_otra_instancia(hijo.pid) and not plataforma.es_otra_instancia(os.getpid())
+           and not plataforma.es_otra_instancia(1), "reconoce otra copia de Puente Remoto por su PID")
+        ok(plataforma.cerrar_proceso(hijo.pid) and hijo.wait(5) is not None, "cierra la otra copia")
+        os.remove(ruta)
+    finally:
+        os.environ.pop("PUENTE_DATOS", None)
+
+
 def main():
     registro.configurar(TMP, "prueba")
     print("A) Unidades")
@@ -588,6 +714,7 @@ def main():
         salida = proc.communicate(timeout=5)[0].decode(errors="replace")
         print("     relay:", " | ".join(salida.strip().splitlines()[-3:]))
 
+    prueba_version_24(srv)
     srv.detener()
     prueba_actualizacion()
     ok(registro.verificar_auditoria()[0], "auditoría íntegra al final")

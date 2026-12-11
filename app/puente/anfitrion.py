@@ -118,7 +118,7 @@ class SesionAnfitrion:
     def _cerrar_sin_sesion(self, reservado):
         if reservado:
             self.srv.liberar(self)
-        self.canal.cerrar()
+        self.canal.cerrar_suave()
 
     def _leer_monitores(self):
         try:

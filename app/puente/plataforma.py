@@ -116,7 +116,19 @@ def comando_inicio() -> str:
     return f'"{exe}" {args}'
 
 
-def inicio_con_windows() -> bool:
+def _quitar_run_viejo():
+    """Versiones anteriores usaban la clave Run (sin permisos de administrador)."""
+    if not ES_WINDOWS:
+        return
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CLAVE_RUN, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, NOMBRE_RUN)
+    except OSError:
+        pass
+
+
+def _run_viejo_activo() -> bool:
     if not ES_WINDOWS:
         return False
     import winreg
@@ -128,8 +140,22 @@ def inicio_con_windows() -> bool:
         return False
 
 
-def fijar_inicio_con_windows(activo: bool):
+def inicio_con_windows() -> bool:
     if not ES_WINDOWS:
+        return False
+    if tarea_existe(TAREA_INICIO):
+        return tarea_habilitada(TAREA_INICIO)
+    return _run_viejo_activo()
+
+
+def fijar_inicio_con_windows(activo: bool):
+    """Con permisos de administrador usa la tarea programada (arranca como
+    administrador sin preguntar); si no, la clave Run de siempre."""
+    if not ES_WINDOWS:
+        return
+    if tarea_existe(TAREA_INICIO) or (es_administrador() and instalar_tareas(inicio=activo)):
+        _schtasks("/Change", "/TN", TAREA_INICIO, "/ENABLE" if activo else "/DISABLE")
+        _quitar_run_viejo()
         return
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CLAVE_RUN, 0, winreg.KEY_SET_VALUE) as k:
@@ -140,6 +166,173 @@ def fijar_inicio_con_windows(activo: bool):
                 winreg.DeleteValue(k, NOMBRE_RUN)
             except OSError:
                 pass
+
+
+# ------------------------------------------------------------------ tareas programadas
+# Abrir siempre con permisos de administrador SIN que Windows pregunte cada vez:
+# tareas programadas con «máximos privilegios» (las crea el instalador, que ya
+# corre como administrador). El programa, si se abre sin permisos, lanza la
+# tarea y se cierra.
+TAREA = "Puente Remoto"
+TAREA_SEGUNDO_PLANO = "Puente Remoto (segundo plano)"
+TAREA_INICIO = "Puente Remoto (inicio con Windows)"
+SIN_VENTANA = 0x08000000
+
+
+def _schtasks(*args, timeout=20):
+    import subprocess
+    try:
+        r = subprocess.run(["schtasks.exe", *args], capture_output=True, timeout=timeout,
+                           creationflags=SIN_VENTANA if ES_WINDOWS else 0)
+        salida = (r.stdout or b"") + (r.stderr or b"")
+        if salida[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            texto = salida.decode("utf-16", "replace")
+        elif b"\x00" in salida[:200]:
+            texto = salida.decode("utf-16-le", "replace")
+        else:
+            texto = salida.decode("mbcs" if ES_WINDOWS else "utf-8", "replace")
+        return r.returncode, texto
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def tarea_existe(nombre: str = TAREA) -> bool:
+    return ES_WINDOWS and _schtasks("/Query", "/TN", nombre)[0] == 0
+
+
+def tarea_habilitada(nombre: str) -> bool:
+    codigo, xml = _schtasks("/Query", "/TN", nombre, "/XML")
+    if codigo != 0:
+        return False
+    import re
+    m = re.search(r"<Settings>.*?<Enabled>(true|false)</Enabled>", xml, re.S)
+    return not (m and m.group(1) == "false")
+
+
+def lanzar_tarea(nombre: str) -> bool:
+    return _schtasks("/Run", "/TN", nombre)[0] == 0
+
+
+def _xml(texto: str) -> str:
+    from xml.sax.saxutils import escape
+    return escape(texto, {'"': "&quot;"})
+
+
+def _xml_tarea(comando, argumentos, carpeta, usuario, al_iniciar_sesion, habilitada):
+    disparador = (f"<LogonTrigger><Enabled>true</Enabled><UserId>{_xml(usuario)}</UserId>"
+                  f"<Delay>PT15S</Delay></LogonTrigger>") if al_iniciar_sesion else ""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Author>Federico Bangher</Author><Description>Abre Puente Remoto con permisos de administrador (para poder manejar todas las ventanas del equipo).</Description></RegistrationInfo>
+  <Triggers>{disparador}</Triggers>
+  <Principals><Principal id="Author"><UserId>{_xml(usuario)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>false</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>{"true" if habilitada else "false"}</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>{_xml(comando)}</Command><Arguments>{_xml(argumentos)}</Arguments><WorkingDirectory>{_xml(carpeta)}</WorkingDirectory></Exec></Actions>
+</Task>
+"""
+
+
+def instalar_tareas(inicio: bool = False) -> bool:
+    """Crea (o actualiza) las tres tareas. Hace falta ser administrador."""
+    if not ES_WINDOWS or not es_administrador():
+        return False
+    import tempfile
+    usuario = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
+    exe, base = programa_y_argumentos("--desde-tarea")
+    carpeta = os.path.dirname(os.path.abspath(sys.argv[0])) if not getattr(sys, "frozen", False) \
+        else os.path.dirname(sys.executable)
+    tareas = ((TAREA, base, False, True),
+              (TAREA_SEGUNDO_PLANO, base + " --minimizado", False, True),
+              (TAREA_INICIO, base + " --minimizado", True, inicio))
+    todo_bien = True
+    for nombre, args, al_iniciar, habilitada in tareas:
+        ruta = os.path.join(tempfile.gettempdir(), f"puente_tarea_{os.getpid()}.xml")
+        try:
+            with open(ruta, "w", encoding="utf-16") as f:
+                f.write(_xml_tarea(exe, args, carpeta, usuario, al_iniciar, habilitada))
+            codigo, texto = _schtasks("/Create", "/TN", nombre, "/XML", ruta, "/F")
+            if codigo != 0:
+                todo_bien = False
+                log.warning("No se pudo crear la tarea %s: %s", nombre, texto.strip())
+        finally:
+            try:
+                os.remove(ruta)
+            except OSError:
+                pass
+    if todo_bien:
+        _quitar_run_viejo()
+    return todo_bien
+
+
+def quitar_tareas():
+    for nombre in (TAREA, TAREA_SEGUNDO_PLANO, TAREA_INICIO):
+        _schtasks("/Delete", "/TN", nombre, "/F")
+
+
+GUARDAS_ELEVACION = ("--desde-tarea", "--elevado", "--sin-admin")
+
+
+def abrir_como_administrador(minimizado: bool) -> bool:
+    """Si este proceso no es administrador, abre el programa como administrador
+    (por la tarea programada, sin preguntar; si no existe, con el aviso de Windows).
+    Devuelve True si lo lanzó (entonces este proceso debe cerrarse)."""
+    if not ES_WINDOWS or es_administrador():
+        return False
+    nombre = TAREA_SEGUNDO_PLANO if minimizado else TAREA
+    if tarea_existe(nombre) and lanzar_tarea(nombre):
+        return True
+    extra = ("--minimizado",) if minimizado else ()
+    return reiniciar_como_administrador(*extra)
+
+
+# ------------------------------------------------------------------ instancias
+def carpeta_instancias() -> str:
+    base = os.environ.get("APPDATA") if ES_WINDOWS else os.path.expanduser("~/.config")
+    carpeta = os.path.join(os.environ.get("PUENTE_DATOS") or os.path.join(base or "", "PuenteRemoto"),
+                           "instancias")
+    os.makedirs(carpeta, exist_ok=True)
+    return carpeta
+
+
+def registrar_instancia():
+    ruta = os.path.join(carpeta_instancias(), f"{os.getpid()}.pid")
+    try:
+        with open(ruta, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    return ruta
+
+
+def es_otra_instancia(pid) -> bool:
+    return bool(pid) and pid != os.getpid() and os.path.exists(os.path.join(carpeta_instancias(), f"{pid}.pid"))
+
+
+def cerrar_proceso(pid: int) -> bool:
+    if not ES_WINDOWS:
+        try:
+            os.kill(pid, 15)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = wintypes.HANDLE
+    h = k32.OpenProcess(0x0001 | 0x00100000, False, pid)        # TERMINATE | SYNCHRONIZE
+    if not h:
+        return False
+    try:
+        ok = bool(k32.TerminateProcess(h, 1))
+        k32.WaitForSingleObject(h, 3000)
+    finally:
+        k32.CloseHandle(h)
+    if ok:
+        try:
+            os.remove(os.path.join(carpeta_instancias(), f"{pid}.pid"))
+        except OSError:
+            pass
+    return ok
 
 
 # ------------------------------------------------------------------ administrador

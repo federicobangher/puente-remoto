@@ -25,7 +25,8 @@ TeamViewer, con seguridad de nivel empresarial:
 -----------
   1) Descomprimí el .7z en una carpeta.
   2) Doble clic en INSTALAR.bat y aceptá el permiso de administrador
-     (para el firewall y la carpeta de políticas).
+     (para el firewall, la carpeta de políticas y para que el programa abra
+     siempre como administrador sin volver a preguntar).
   3) El instalador busca todos los Python que tengas y usa el más nuevo
      (3.12 a 3.15, 64 bits). Si no tenés ninguno, instala la ÚLTIMA versión
      estable de python.org (verificando su firma digital). Las librerías
@@ -143,11 +144,16 @@ ACTUALIZAR Y DESINSTALAR
   - La pantalla de bloqueo y las ventanas de UAC no se ven (escritorio
     protegido de Windows). Para eso hace falta un servicio de Windows
     (posible mejora futura).
-  - Programas abiertos como administrador (instaladores, etc.): Windows no
-    deja que un programa común los maneje. Si pasa, el visor muestra un aviso
-    rojo; en la otra PC hay que tocar "Reiniciar como administrador" (en el
-    cartel rojo, en la ventana o en el ícono junto al reloj). La conexión se
-    recupera sola, con la misma contraseña.
+  - Programas abiertos como administrador (instaladores, etc.): Puente Remoto
+    se abre siempre como administrador (acceso total), así que los maneja.
+    Si se instaló sin permisos de administrador y pasa, el visor muestra un
+    aviso rojo; en la otra PC hay que tocar "Reiniciar como administrador"
+    (en el cartel rojo, en la ventana o en el ícono junto al reloj). La
+    conexión se recupera sola, con la misma contraseña.
+  - Error "10054" o "cortó la conexión de golpe": en el otro equipo fijate
+    que diga "Red local: ...:7070" en verde. Si dice que el puerto está
+    ocupado, tocá "Cerrar el programa que ocupa el puerto". Si está en verde,
+    revisá el antivirus/firewall (Avast: permitir Puente Remoto / Python).
   - Si se corta la conexión, el visor reintenta solo durante ~1,5 minutos.
   - No transmite sonido. Los archivos van del que controla al controlado.
   - Firewall: reglas sólo para redes Privadas/Dominio. Si tu red figura
@@ -157,7 +163,7 @@ ACTUALIZAR Y DESINSTALAR
 
 7. PRUEBAS
 ----------
-  La carpeta "pruebas" tiene la batería automática (78 verificaciones):
+  La carpeta "pruebas" tiene la batería automática (88 verificaciones):
       %LOCALAPPDATA%\Programs\PuenteRemoto\venv\Scripts\python.exe pruebas\prueba_integral.py
 
 --------------------------------------------------------------
