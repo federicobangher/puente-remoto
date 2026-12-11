@@ -12,7 +12,7 @@ import time
 from . import protocolo as P
 from .identidad import EquiposConocidos, huella
 from .pantalla import Decodificador
-from .red import (buscar_equipos, conectar_directo, conectar_por_relay, es_id,
+from .red import (PUERTO_DEFECTO, buscar_equipos, conectar_directo, conectar_por_relay, es_id,
                   separar_host_puerto)
 from .registro import auditar
 
@@ -48,13 +48,23 @@ def abrir_conexion(destino: str, cfg, avisar=lambda texto: None):
             except OSError:
                 raise P.ErrorProtocolo("No se pudo contactar al servidor intermediario")
         if sin_puerto:
-            raise P.ErrorProtocolo("Ese equipo está en tu red, pero no puede recibir conexiones: su puerto "
-                                   "7070 lo ocupa otro programa (puede ser otra copia de Puente Remoto).\n"
+            raise P.ErrorProtocolo("Ese equipo está en tu red, pero no puede recibir conexiones: sus puertos "
+                                   "los ocupan otros programas.\n"
                                    "En ese equipo tocá «Reintentar conexión» o «Cerrar el programa que "
                                    "ocupa el puerto».")
         raise P.ErrorProtocolo("No se encontró ese ID en la red local.\n"
                                "Para conectarte por internet configurá el servidor intermediario.")
-    host, puerto = separar_host_puerto(destino, 7070)
+    host, puerto = separar_host_puerto(destino, 0)
+    if not puerto:
+        # sin puerto escrito: se le pregunta al equipo en cuál escucha (puede usar uno alternativo)
+        puerto = PUERTO_DEFECTO
+        try:
+            for eq in buscar_equipos(0.6, destinos=[host]):
+                if eq.get("escucha") is not False:
+                    puerto = int(eq["puerto"])
+                    break
+        except (OSError, ValueError):
+            pass
     avisar(f"Conectando a {host}:{puerto}…")
     try:
         return conectar_directo(host, puerto), ""
@@ -98,7 +108,8 @@ def conectar(destino: str, password: str, cfg, conocidos: EquiposConocidos,
         if isinstance(e, (ConnectionResetError, ConnectionAbortedError)):
             raise P.ErrorProtocolo(
                 "El otro equipo cortó la conexión de golpe. Suele ser por una de estas causas:\n"
-                "• allá el puerto 7070 lo ocupa otro programa (por ejemplo una copia vieja de Puente Remoto);\n"
+                "• allá ese puerto lo ocupa otro programa (por ejemplo AnyDesk usa el 7070, o una copia vieja de "
+                "Puente Remoto);\n"
                 "• un antivirus o firewall (por ejemplo Avast) bloquea la conexión;\n"
                 "• los dos equipos tienen versiones distintas de Puente Remoto.")
         if isinstance(e, P.ConexionCerrada):

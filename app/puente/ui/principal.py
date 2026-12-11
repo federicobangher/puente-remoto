@@ -76,6 +76,7 @@ class App:
                 self.root.iconify()
         self.root.after(30, self._tick)
         self.root.after(PRIMERA_BUSQUEDA_MS, self._busqueda_automatica)
+        self.root.after(1500, self._resultado_actualizacion)
 
     # ================================================================ ventana / ícono
     def mostrar(self):
@@ -300,7 +301,9 @@ class App:
                          firmada=info.get("firmada", False))
         self.bandeja.avisar(f"Actualizando {NOMBRE} a la {info['version']}…")
         try:
-            actualizacion.lanzar_instalador(ps1, minimizado=not self.visible())
+            actualizacion.marcar_en_curso(info["version"])
+            actualizacion.lanzar_instalador(ps1, minimizado=not self.visible(),
+                                            visible=not auto and self.visible())
         except OSError as e:
             self._actualizando = False
             self.aviso(f"No se pudo iniciar la instalación: {e}")
@@ -310,6 +313,29 @@ class App:
             s.terminar(f"El otro equipo se está actualizando a la {info['version']}; reconectando…",
                        reconectar=True)
         self.salir(confirmar=False)
+
+    def _resultado_actualizacion(self):
+        """Al abrir: avisa cómo terminó la última actualización."""
+        estado = actualizacion.leer_estado()
+        if not estado or estado.get("resultado") == "en_curso":
+            return
+        actualizacion.borrar_estado()
+        version = str(estado.get("version", ""))
+        if estado.get("resultado") == "ok":
+            if version == VERSION:
+                registro.auditar("actualizacion_terminada", version=VERSION)
+                self.bandeja.avisar(f"{NOMBRE} se actualizó a la {VERSION}")
+            return
+        mensaje = str(estado.get("mensaje") or "error desconocido")[:500]
+        detalle = str(estado.get("log") or "")
+        registro.auditar("actualizacion_fallida", version=version, motivo=mensaje[:200])
+        self.mostrar()
+        if messagebox.askyesno(NOMBRE, f"No se pudo instalar la versión {version}:\n\n{mensaje}\n\n"
+                                       + (f"Detalle completo en:\n{detalle}\n\n" if detalle else "")
+                                       + "¿Abrir la página para descargarla e instalarla a mano?",
+                               icon="warning", parent=self.root):
+            import webbrowser
+            webbrowser.open(f"https://github.com/{actualizacion.REPO}/releases/latest")
 
     def desinstalar(self):
         if self.cfg.politica.get("permitir_desinstalar") is False:
@@ -543,7 +569,11 @@ class App:
         if not self.cfg["escucha_lan"]:
             self.lbl_lan.configure(text="○  Red local: desactivada", fg=T.TENUE)
         elif self.servicio.escucha:
-            self.lbl_lan.configure(text=f"●  Red local: {ip_local()}:{self.cfg['puerto']}", fg=T.VERDE)
+            nota = ""
+            if self.servicio.puerto_lan != int(self.cfg["puerto"]):
+                nota = f"  (el {self.cfg['puerto']} está ocupado)"
+            self.lbl_lan.configure(text=f"●  Red local: {ip_local()}:{self.servicio.puerto_lan}{nota}",
+                                   fg=T.VERDE)
         else:
             self.lbl_lan.configure(text=f"✖  Red local: {self.servicio.estado_lan}", fg=T.ROJO_CLARO)
         estado, detalle = self.servicio.estado_relay
@@ -1087,6 +1117,32 @@ def _escuchar_pedidos_de_mostrar(app):
     threading.Thread(target=esperar, daemon=True, name="pedido-mostrar").start()
 
 
+def _seguir_si_hay_actualizacion_en_curso(minimizado) -> bool:
+    """Si se está instalando una actualización, no abre la versión vieja."""
+    estado = actualizacion.leer_estado()
+    if not estado or estado.get("resultado") != "en_curso":
+        return True
+    try:
+        hace = time.time() - float(estado.get("inicio", 0))
+    except (TypeError, ValueError):
+        hace = 1e9
+    if not 0 <= hace < 600:
+        actualizacion.borrar_estado()          # quedó colgado de antes: se ignora
+        return True
+    if minimizado:
+        return False
+    raiz = tk.Tk()
+    raiz.withdraw()
+    seguir = messagebox.askyesno(
+        NOMBRE, f"Se está instalando la versión {estado.get('version', '')} (empezó hace {int(hace)} s).\n"
+                "Cuando termine, Puente Remoto se abre solo.\n\n¿Abrir igual la versión actual?",
+        default="no", parent=raiz)
+    raiz.destroy()
+    if seguir:
+        actualizacion.borrar_estado()
+    return seguir
+
+
 def main():
     argv = sys.argv
     if "--instalar-tareas" in argv:                     # lo usa el instalador (como administrador)
@@ -1095,6 +1151,8 @@ def main():
         plataforma.quitar_tareas()
         sys.exit(0)
     minimizado = "--minimizado" in argv
+    if not _seguir_si_hay_actualizacion_en_curso(minimizado):
+        return
     sin_relanzar = any(g in argv for g in plataforma.GUARDAS_ELEVACION)
     if "--elevado" in argv:
         # reinicio como administrador: esperar a que cierre la copia anterior

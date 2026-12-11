@@ -291,6 +291,14 @@ def prueba_actualizacion():
             ok(False, "firma falsa")
         except A.ErrorActualizacion as e:
             ok("NO es válida" in str(e), "firma hecha con otra clave rechazada")
+        A.marcar_en_curso("9.9.9")
+        en_curso = A.leer_estado()
+        with open(A.ruta_estado(), "w", encoding="utf-8-sig") as f:    # así lo escribe el instalador
+            f.write('{"version": "9.9.9", "resultado": "error", "mensaje": "sin internet", "log": "x.log"}')
+        fallo = A.leer_estado()
+        A.borrar_estado()
+        ok(en_curso and en_curso["resultado"] == "en_curso" and fallo["mensaje"] == "sin internet"
+           and A.leer_estado() is None, "el resultado de la instalación queda registrado para avisarlo")
         malo = os.path.join(TMP, "malo.zip")
         with zipfile.ZipFile(malo, "w") as z:
             z.writestr("../../fuera.txt", "x")
@@ -357,6 +365,10 @@ def prueba_version_24(srv):
     eqs = buscar_equipos(0.8, destinos=["127.0.0.1"])
     propio = [e for e in eqs if e["id"] == cfg_a["id"]]
     ok(propio and propio[0].get("escucha") is True, "la búsqueda informa si el equipo recibe conexiones")
+    time.sleep(0.4)                                # (la búsqueda limita las preguntas seguidas)
+    sock_ip, _ = cliente.abrir_conexion("127.0.0.1", cfg_v)
+    ok(sock_ip.getpeername()[1] == srv.puerto_lan, "conexión por IP sin puerto: averigua en qué puerto escucha")
+    sock_ip.close()
 
     # 4) rechazo con cierre ordenado: el visor recibe el motivo aunque haya mandado datos de más
     a, b = socket.socketpair()
@@ -641,19 +653,36 @@ def main():
     ok(esperar(lambda: srv.sesion is None), "cerrar una sesión que no arrancó libera al otro equipo")
     cfg_a["desatendido_activo"] = True
 
-    print("C3) Puerto ocupado y recuperación sola")
-    ocupante = socket.socket()
-    ocupante.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    ocupante.bind(("0.0.0.0", 17090))
-    ocupante.listen(1)
+    print("C3) Puerto ocupado: puerto alternativo y recuperación sola")
+
+    def ocupar(puerto):
+        o = socket.socket()
+        o.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        o.bind(("0.0.0.0", puerto))
+        o.listen(1)
+        return o
+    ocupante = ocupar(17090)                      # como AnyDesk con el 7070
     cfg_p2 = nueva_cfg("puerto", puerto=17090)
     srv2 = Servicio(cfg_p2, Identidad(cfg_p2.carpeta), UIFalsa(), fabrica_captura=CapturaFalsa,
                     entrada=EntradaNula())
     srv2.iniciar()
-    ok(srv2.escucha is None and "17090" in srv2.estado_lan, f"puerto ocupado informado: {srv2.estado_lan}")
-    ocupante.close()
+    ok(srv2.escucha is not None and srv2.puerto_lan == 17091 and "17091" in srv2.estado_lan,
+       f"puerto ocupado: usa el siguiente solo: {srv2.estado_lan}")
+    srv2.detener()
+    ocupantes = [ocupante] + [ocupar(p) for p in range(17091, 17100)]
+    srv2.iniciar()
+    ok(srv2.escucha is None and "17090" in srv2.estado_lan, f"todos ocupados, informado: {srv2.estado_lan}")
+    for o in ocupantes:
+        o.close()
     ok(esperar(lambda: srv2.escucha is not None, 10), "al liberarse el puerto se recupera solo")
     srv2.detener()
+    vieja = os.path.join(TMP, "config_vieja")
+    os.makedirs(vieja, exist_ok=True)
+    with open(os.path.join(vieja, "config.json"), "w") as f:
+        json.dump({"version_config": 2, "puerto": 7070, "nombre": "PC vieja"}, f)
+    migrada = Configuracion(vieja, Politica(os.path.join(TMP, "no_existe.json")))
+    ok(migrada["puerto"] == 47070 and migrada["nombre"] == "PC vieja",
+       "configuración vieja: el puerto 7070 (de AnyDesk) pasa al 47070")
 
     print("D) Suplantación de identidad")
     otro = Identidad(os.path.join(TMP, "impostor"))

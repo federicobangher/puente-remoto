@@ -58,7 +58,7 @@ def limpiar_id(texto: str) -> str:
 
 
 VALORES = {
-    "version_config": 2,
+    "version_config": 3,
     "id": "",
     "nombre": "",
     "sal": "",
@@ -67,7 +67,7 @@ VALORES = {
     "desatendido_clave": "",          # protegida (DPAPI)
     "renovar_tras_sesion": True,
     "escucha_lan": True,
-    "puerto": 7070,
+    "puerto": 47070,              # 7070 lo usa AnyDesk
     "relay_host": "",
     "relay_puerto": 7075,
     "relay_clave": "",                # protegida (DPAPI)
@@ -149,6 +149,12 @@ class Configuracion:
                         self.datos[k] = v
             if isinstance(leidos, dict) and leidos.get("version_config", 1) < 2:
                 self._migrar_v1(leidos)
+            if isinstance(leidos, dict) and leidos.get("version_config", 1) < 3:
+                # hasta la 2.4 el puerto era 7070, el mismo de AnyDesk: se cambia
+                if self.datos["puerto"] == 7070:
+                    self.datos["puerto"] = VALORES["puerto"]
+                self.datos["version_config"] = 3
+                self._migrada = True
         except FileNotFoundError:
             pass
         except (OSError, ValueError):

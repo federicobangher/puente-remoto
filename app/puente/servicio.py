@@ -9,6 +9,7 @@ from .anfitrion import SesionAnfitrion
 from .config import nueva_password_temporal
 from .pantalla import Captura
 from .plataforma import es_otra_instancia, proceso_en_puerto
+from .red import PUERTOS_ALTERNATIVOS
 from .red import ClienteRelay, EscuchaDirecta, RespondedorLAN
 from .registro import auditar
 
@@ -72,7 +73,7 @@ class Servicio:
                                  daemon=True, name="reintento-lan").start()
             try:
                 self.busqueda = RespondedorLAN(lambda: {"id": self.cfg["id"], "nombre": self.cfg["nombre"],
-                                                        "puerto": int(self.cfg["puerto"]),
+                                                        "puerto": self.puerto_lan,
                                                         "escucha": self.escucha is not None})
                 self.busqueda.start()
             except OSError:
@@ -87,33 +88,49 @@ class Servicio:
             self._estado_relay("apagado", "")
         self.ui.estado_red_cambiado()
 
+    @property
+    def puerto_lan(self) -> int:
+        """El puerto en el que se escucha de verdad (puede ser uno alternativo)."""
+        return self.escucha.puerto if self.escucha else int(self.cfg["puerto"])
+
     def _abrir_escucha(self) -> bool:
         puerto = int(self.cfg["puerto"])
-        try:
-            self.escucha = EscuchaDirecta(puerto, self._entrante)
+        primer_error = None
+        for alternativo in range(puerto, min(puerto + PUERTOS_ALTERNATIVOS, 65535) + 1):
+            try:
+                self.escucha = EscuchaDirecta(alternativo, self._entrante)
+            except OSError as e:
+                primer_error = primer_error or e
+                continue
             self.escucha.start()
-            self.estado_lan = f"Escuchando en el puerto {puerto}"
             self.puerto_ocupado_por = None
-            return True
-        except OSError as e:
-            self.escucha = None
-            self.puerto_ocupado_por = None
-            quien = proceso_en_puerto(puerto)
-            if quien and quien[0] == "escuchando":
-                propia = es_otra_instancia(quien[2]) or str(quien[1]).lower() == "puenteremoto.exe"
-                self.puerto_ocupado_por = (quien[2], quien[1], propia)
-                if propia:
-                    self.estado_lan = (f"Hay otra copia de Puente Remoto abierta (PID {quien[2]}) "
-                                       f"que ocupa el puerto {puerto}")
-                else:
-                    self.estado_lan = (f"El puerto {puerto} lo está usando otro programa: "
-                                       f"{quien[1]} (PID {quien[2]})")
-            elif quien:
-                self.estado_lan = f"El puerto {puerto} se está liberando; reintento solo…"
+            if alternativo == puerto:
+                self.estado_lan = f"Escuchando en el puerto {puerto}"
             else:
-                self.estado_lan = f"No se pudo usar el puerto {puerto} ({e.strerror or e}); reintento solo…"
-            log.warning(self.estado_lan)
-            return False
+                quien = proceso_en_puerto(puerto)
+                nombre = f" (lo usa {quien[1]})" if quien and quien[0] == "escuchando" and quien[1] else ""
+                self.estado_lan = f"Escuchando en el puerto {alternativo}: el {puerto} está ocupado{nombre}"
+                log.info(self.estado_lan)
+            return True
+        e = primer_error
+        self.escucha = None
+        self.puerto_ocupado_por = None
+        quien = proceso_en_puerto(puerto)
+        if quien and quien[0] == "escuchando":
+            propia = es_otra_instancia(quien[2]) or str(quien[1]).lower() == "puenteremoto.exe"
+            self.puerto_ocupado_por = (quien[2], quien[1], propia)
+            if propia:
+                self.estado_lan = (f"Hay otra copia de Puente Remoto abierta (PID {quien[2]}) "
+                                   f"que ocupa el puerto {puerto}")
+            else:
+                self.estado_lan = (f"El puerto {puerto} lo está usando otro programa: "
+                                   f"{quien[1]} (PID {quien[2]})")
+        elif quien:
+            self.estado_lan = f"El puerto {puerto} se está liberando; reintento solo…"
+        else:
+            self.estado_lan = f"No se pudo usar el puerto {puerto} ({e.strerror or e}); reintento solo…"
+        log.warning(self.estado_lan)
+        return False
 
     def _reintentar_escucha(self, generacion):
         for espera in (3, 5, 10, 15, 30, 30, 60, 60, 120):

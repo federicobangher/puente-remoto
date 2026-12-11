@@ -123,6 +123,32 @@ jobs:
         shell: pwsh
         run: python pruebas/prueba_integral.py
 
+      # Instalación completa de verdad, como en cada PC (Windows PowerShell 5.1, como administrador)
+      - name: Instalación y desinstalación reales
+        shell: powershell
+        run: |
+          $estado = Join-Path $env:RUNNER_TEMP 'estado.json'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File instalador\instalar.ps1 -Silencioso -ArchivoEstado $estado
+          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -ErrorAction SilentlyContinue; throw "El instalador terminó con código $LASTEXITCODE" }
+          $r = Get-Content $estado -Raw | ConvertFrom-Json
+          if ($r.resultado -ne 'ok') { throw "Estado de la instalación: $($r.resultado) $($r.mensaje)" }
+          $dest = Join-Path $env:LOCALAPPDATA 'Programs\PuenteRemoto'
+          $v = (Select-String -Path app/puente/__init__.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if (-not (Select-String -Path "$dest\app\puente\__init__.py" -Pattern "VERSION = `"$v`"" -Quiet)) { throw 'No quedó instalada esta versión' }
+          & "$dest\venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$dest\app'); import puente.ui.principal; print('módulos ok')"
+          if ($LASTEXITCODE -ne 0) { throw 'El programa instalado no carga' }
+          foreach ($t in @('Puente Remoto', 'Puente Remoto (segundo plano)', 'Puente Remoto (inicio con Windows)')) {
+            if (-not (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue)) { throw "Falta la tarea $t" }
+          }
+          if ((Get-ScheduledTask -TaskName 'Puente Remoto').Principal.RunLevel -ne 'Highest') { throw 'La tarea no abre como administrador' }
+          if (-not (Get-NetFirewallRule -DisplayName 'Puente Remoto (conexiones TCP 47070-47079)' -ErrorAction SilentlyContinue)) { throw 'Falta la regla del firewall' }
+          Write-Host 'Instalado: archivos, entorno, tareas de administrador y firewall correctos.'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File "$dest\desinstalar.ps1" -Silencioso -BorrarConfiguracion
+          Start-Sleep -Seconds 2
+          if (Get-ScheduledTask -TaskName 'Puente Remoto' -ErrorAction SilentlyContinue) { throw 'La desinstalación dejó la tarea' }
+          if (Test-Path "$dest\app") { throw 'La desinstalación dejó archivos' }
+          Write-Host 'Desinstalado sin dejar restos.'
+
       - name: Versión portable (PuenteRemoto.exe)
         shell: pwsh
         run: |

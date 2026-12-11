@@ -1,6 +1,24 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.4.2  (diciembre 2026) - Ya no choca con AnyDesk y actualización a la vista
+  - Causa real del error 10054: AnyDesk usa el puerto 7070, el mismo que usaba
+    Puente Remoto. En la PC con AnyDesk, las conexiones le llegaban a AnyDesk y
+    las cortaba. Ahora el puerto es el 47070 (se cambia solo al actualizar).
+  - Si el puerto está ocupado, usa solo el siguiente libre (47071 a 47079) y
+    lo anuncia en la red: conectarse por ID sigue funcionando igual. Al
+    conectarse por IP sin puerto, le pregunta al equipo en cuál escucha.
+  - Firewall: se abren los puertos TCP 47070 a 47079 (redes privadas).
+  - Actualización a la vista: al tocar "Actualizar ahora" se abre la ventana
+    "Actualizando Puente Remoto" con el avance; si algo falla, el motivo
+    queda en pantalla. Al volver a abrir, el programa avisa cómo terminó (y si
+    falló, ofrece descargarla a mano).
+  - Mientras se instala una actualización no se abre la versión vieja por
+    error (pregunta antes).
+  - Cada versión se instala y desinstala de verdad en Windows en GitHub antes
+    de publicarse (archivos, librerías, tareas de administrador, firewall).
+  - 94 pruebas automáticas (antes 90).
+
 2.4.1  (diciembre 2026) - Búsqueda de actualizaciones sin límite
   - Corregido "No se pudo conectar con GitHub (rate limit exceeded)": la
     búsqueda usaba la API de GitHub, que permite sólo 60 consultas por hora

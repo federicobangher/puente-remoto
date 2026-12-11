@@ -64,11 +64,14 @@ dialogos.consentimiento = consentimiento
 principal.dialogos.consentimiento = consentimiento
 principal.puede_elevar = lambda: True          # simula Windows sin permisos de administrador
 
-# Ocupamos el puerto 7070 para probar el aviso y "Reintentar"
-ocupante = socket.socket()
-ocupante.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-ocupante.bind(("0.0.0.0", 7070))
-ocupante.listen(1)
+# Ocupamos los puertos 47070-47079 para probar el aviso y "Reintentar"
+ocupantes = []
+for _p in range(47070, 47080):
+    _o = socket.socket()
+    _o.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    _o.bind(("0.0.0.0", _p))
+    _o.listen(1)
+    ocupantes.append(_o)
 
 app = principal.App()
 app.root.report_callback_exception = lambda *a: (falla(repr(a[1])))
@@ -117,7 +120,8 @@ def p_puerto():
         falla("el texto del estado puede quedar cortado")
     captura("0_puerto_ocupado")
     app.servicio.puerto_ocupado_por = None
-    ocupante.close()
+    for o in ocupantes:
+        o.close()
     app.reintentar_red()
     esperar(lambda: app.servicio.escucha is not None and not app.btn_reintentar.winfo_ismapped(),
             8000, p_conectar, "recuperar el puerto con Reintentar")

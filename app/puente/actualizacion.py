@@ -356,17 +356,50 @@ def preparar_instalador(ruta_zip: str) -> str:
     raise ErrorActualizacion("El paquete no trae el instalador")
 
 
-def lanzar_instalador(ruta_ps1: str, minimizado: bool):
-    """Ejecuta la instalación silenciosa en otro proceso (sobrevive a este)."""
+def ruta_estado() -> str:
+    from .config import carpeta_datos
+    return os.path.join(carpeta_datos(), "actualizacion.json")
+
+
+def marcar_en_curso(version: str):
+    try:
+        with open(ruta_estado(), "w", encoding="utf-8") as f:
+            json.dump({"version": version, "resultado": "en_curso", "inicio": time.time()}, f)
+    except OSError:
+        pass
+
+
+def leer_estado():
+    """Cómo terminó (o si sigue) la última actualización: dict o None."""
+    try:
+        with open(ruta_estado(), "r", encoding="utf-8-sig") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def borrar_estado():
+    try:
+        os.remove(ruta_estado())
+    except OSError:
+        pass
+
+
+def lanzar_instalador(ruta_ps1: str, minimizado: bool, visible: bool = False):
+    """Ejecuta el instalador en otro proceso (sobrevive a este). Visible: en una
+    ventana que muestra el avance y, si algo falla, el motivo."""
     args = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ruta_ps1,
-            "-Silencioso", "-Abrir"]
+            "-Abrir", "-ArchivoEstado", ruta_estado()]
+    if not visible:
+        args.append("-Silencioso")
     if minimizado:
         args.append("-Minimizado")
     banderas = 0
     if sys.platform == "win32":
-        banderas = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED | NEW_GROUP | NO_WINDOW
-    subprocess.Popen(args, creationflags=banderas, close_fds=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        banderas = (0x00000010 | 0x00000200) if visible else (0x00000008 | 0x00000200 | 0x08000000)
+    subprocess.Popen(args, creationflags=banderas, close_fds=True, stdin=None if visible else subprocess.DEVNULL,
+                     stdout=None if visible else subprocess.DEVNULL, stderr=None if visible else subprocess.DEVNULL)
 
 
 def lanzar_desinstalador(borrar_configuracion: bool) -> bool:

@@ -16,6 +16,8 @@ from .protocolo import (ConexionCerrada, ErrorProtocolo, b64, configurar_socket,
 
 log = logging.getLogger("puente.red")
 PUERTO_DESCUBRIMIENTO = 7071
+PUERTO_DEFECTO = 47070
+PUERTOS_ALTERNATIVOS = 9        # si el puerto está ocupado se prueba con los 9 siguientes
 PREGUNTA = b"PUENTE-REMOTO-2?"
 
 

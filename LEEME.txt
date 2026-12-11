@@ -151,19 +151,21 @@ ACTUALIZAR Y DESINSTALAR
     (en el cartel rojo, en la ventana o en el ícono junto al reloj). La
     conexión se recupera sola, con la misma contraseña.
   - Error "10054" o "cortó la conexión de golpe": en el otro equipo fijate
-    que diga "Red local: ...:7070" en verde. Si dice que el puerto está
+    que diga "Red local: ...:47070" (o 47071...) en verde. AnyDesk usa el
+    7070: por eso Puente Remoto usa el 47070. Si dice que el puerto está
     ocupado, tocá "Cerrar el programa que ocupa el puerto". Si está en verde,
     revisá el antivirus/firewall (Avast: permitir Puente Remoto / Python).
   - Si se corta la conexión, el visor reintenta solo durante ~1,5 minutos.
   - No transmite sonido. Los archivos van del que controla al controlado.
   - Firewall: reglas sólo para redes Privadas/Dominio. Si tu red figura
     como Pública, cambiala a Privada o usá el servidor intermediario.
-  Puertos: 7070 TCP (red local), 7071 UDP (búsqueda), 7075 TCP (servidor).
+  Puertos: 47070 TCP (red local; si está ocupado, 47071 a 47079), 7071 UDP
+  (búsqueda), 7075 TCP (servidor).
 
 
 7. PRUEBAS
 ----------
-  La carpeta "pruebas" tiene la batería automática (90 verificaciones):
+  La carpeta "pruebas" tiene la batería automática (94 verificaciones):
       %LOCALAPPDATA%\Programs\PuenteRemoto\venv\Scripts\python.exe pruebas\prueba_integral.py
 
 --------------------------------------------------------------

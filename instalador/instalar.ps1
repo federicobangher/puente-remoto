@@ -5,21 +5,30 @@
 #   INSTALAR.bat /S        instalación silenciosa (para desplegar en muchas PCs;
 #                          ejecutar como administrador; código de salida 0 = OK)
 #   -Abrir [-Minimizado]   (lo usa la actualización automática) abre el programa al terminar
-param([switch]$Silencioso, [switch]$Abrir, [switch]$Minimizado)
+#   -ArchivoEstado <ruta>  (lo usa la actualización) deja ahí cómo terminó
+param([switch]$Silencioso, [switch]$Abrir, [switch]$Minimizado, [string]$ArchivoEstado = '')
 
 $ErrorActionPreference = 'Continue'
-$version = '2.4.1'
+$version = '2.4.2'
 $raiz = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $destino = Join-Path $env:LOCALAPPDATA 'Programs\PuenteRemoto'
 $registroInst = Join-Path $env:TEMP 'PuenteRemoto_instalacion.log'
 $esAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 try { Start-Transcript -Path $registroInst -Force | Out-Null } catch { }
-if (-not $Silencioso) { $Host.UI.RawUI.WindowTitle = 'Instalador de Puente Remoto' }
+if (-not $Silencioso) { $Host.UI.RawUI.WindowTitle = $(if ($ArchivoEstado) { 'Actualizando Puente Remoto' } else { 'Instalador de Puente Remoto' }) }
 
 function Paso($t)   { Write-Host ''; Write-Host "==> $t" -ForegroundColor Red }
 function Bien($t)   { Write-Host "    $t" -ForegroundColor Green }
 function Aviso($t)  { Write-Host "    $t" -ForegroundColor Gray }
+function Guardar-Estado([string]$resultado, [string]$mensaje) {
+    if (-not $ArchivoEstado) { return }
+    try {
+        @{ version = $version; resultado = $resultado; mensaje = $mensaje; log = $registroInst;
+           fecha = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -LiteralPath $ArchivoEstado -Encoding UTF8
+    } catch { }
+}
 function Fallar($t) {
+    Guardar-Estado 'error' $t
     Write-Host ''
     Write-Host "ERROR: $t" -ForegroundColor Red
     Write-Host "Detalle completo en: $registroInst"
@@ -275,7 +284,7 @@ if (-not $tareasOk -and $conWindows) {
 Paso 'Configurando el Firewall de Windows...'
 if ($esAdmin) {
     Remove-NetFirewallRule -DisplayName 'Puente Remoto*' -ErrorAction SilentlyContinue
-    New-NetFirewallRule -DisplayName 'Puente Remoto (conexiones TCP 7070)' -Direction Inbound -Protocol TCP -LocalPort 7070 -Action Allow -Profile Private,Domain | Out-Null
+    New-NetFirewallRule -DisplayName 'Puente Remoto (conexiones TCP 47070-47079)' -Direction Inbound -Protocol TCP -LocalPort 47070-47079 -Action Allow -Profile Private,Domain | Out-Null
     New-NetFirewallRule -DisplayName 'Puente Remoto (búsqueda UDP 7071)' -Direction Inbound -Protocol UDP -LocalPort 7071 -Action Allow -Profile Private,Domain | Out-Null
     $base = & $vpy -c "import sys,os; print(os.path.dirname(getattr(sys,'_base_executable',sys.executable)))" 2>$null
     foreach ($exe in @("$base\python.exe", "$base\pythonw.exe")) {
@@ -313,6 +322,7 @@ Write-Host '============================================' -ForegroundColor Red
 Write-Host "   Puente Remoto $version quedó instalado." -ForegroundColor Green
 Write-Host '============================================' -ForegroundColor Red
 try { Stop-Transcript | Out-Null } catch { }
+Guardar-Estado 'ok' ''
 if (-not $Silencioso -or $Abrir) {
     $tarea = if ($Minimizado) { 'Puente Remoto (segundo plano)' } else { 'Puente Remoto' }
     if ($tareasOk) {
