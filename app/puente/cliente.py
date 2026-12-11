@@ -143,7 +143,6 @@ class SesionVisor:
         self.decod = Decodificador()
         self.lock_imagen = threading.Lock()
         self.nuevo = False
-        self.sin_confirmar = 0
         self.activo = False
         self.motivo_fin = ""
         self._control = queue.Queue()
@@ -217,12 +216,19 @@ class SesionVisor:
         if self.permisos["portapapeles"] and len(datos) <= 1_000_000:
             self.enviar(P.T_PORTAPAPELES, datos)
 
-    def confirmar_mostrado(self):
+    def tomar_para_dibujar(self):
+        """(imagen, zona cambiada, cursor) del último cuadro, o None si no hay nada
+        nuevo. Copia sólo la zona cambiada, para soltar enseguida el cuadro."""
         with self.lock_imagen:
-            n, self.sin_confirmar = self.sin_confirmar, 0
+            if not self.nuevo or self.decod.imagen is None:
+                return None
             self.nuevo = False
-        if n:
-            self.enviar(P.T_ACK, struct.pack("!H", min(n, 65535)))
+            img = self.decod.imagen
+            zona = self.decod.tomar_sucio() or (0, 0, img.width, img.height)
+            area = (zona[2] - zona[0]) * (zona[3] - zona[1])
+            if area >= 0.5 * img.width * img.height:
+                zona = (0, 0, img.width, img.height)
+            return img.crop(zona), zona, img.size, self.decod.cursor
 
     def enviar_archivos(self, rutas):
         threading.Thread(target=self._enviar_archivos, args=(list(rutas),), daemon=True,
@@ -273,8 +279,10 @@ class SesionVisor:
                 if tipo == P.T_CUADRO:
                     with self.lock_imagen:
                         self.decod.aplicar(datos)
-                        self.sin_confirmar += 1
                         self.nuevo = True
+                    # se confirma al recibirlo (no al dibujarlo): el otro equipo ya
+                    # prepara el siguiente mientras acá se dibuja el último
+                    self.enviar(P.T_ACK, b"\x00\x01")
                     self.cuadros += 1
                 elif tipo == P.T_PORTAPAPELES:
                     if self.al_portapapeles and self.permisos["portapapeles"]:

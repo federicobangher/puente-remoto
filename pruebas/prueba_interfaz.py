@@ -6,6 +6,7 @@ Uso:  xvfb-run -s "-screen 0 1600x1000x24" python pruebas/prueba_interfaz.py
 """
 import os
 import socket
+import threading
 import sys
 import tempfile
 import tkinter as tk
@@ -168,6 +169,8 @@ def p_corte2():
 
 def p_solo_ver():
     print("reconectado: cuadros", app.visores[0].sesion.cuadros)
+    if sum(1 for t in threading.enumerate() if t.name == "video" and t.is_alive()) != 1:
+        falla("quedó más de un hilo de video")
     if any(isinstance(w, dialogos.VentanaReconexion) and w.winfo_exists() for w in r.winfo_children()):
         falla("quedó abierta la ventana de reconexión")
     app.alternar_control()

@@ -1,6 +1,24 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.5.0  (diciembre 2026) - Más fluido
+  - El equipo que controla confirma cada imagen apenas le llega (antes,
+    recién después de dibujarla): el otro equipo ya prepara la siguiente
+    mientras tanto. Hasta 3 imágenes en camino (antes 2).
+  - Se dibuja sólo la parte de la pantalla que cambió (antes, la imagen
+    entera cada vez, que era lo más lento del lado del que controla).
+  - El equipo controlado achica sólo las partes que cambiaron (antes, la
+    pantalla entera en cada imagen, lo más lento de ese lado).
+  - Las imágenes se comprimen y descomprimen en paralelo (varios núcleos).
+  - Al hacer clic o tocar una tecla, el equipo controlado captura enseguida
+    (sin esperar a la próxima imagen): el doble clic y abrir carpetas se ven
+    antes.
+  - Modo Automático: prioriza la fluidez (de 10 a 30 imágenes por segundo)
+    y después sube la calidad.
+  - Medido con un cambio chico en pantalla (por ejemplo, pasar el mouse por
+    un botón): achicar la imagen baja de ~14 ms a ~6 ms y dibujarla de
+    ~6 ms a menos de 1 ms.
+
 2.4.2  (diciembre 2026) - Ya no choca con AnyDesk y actualización a la vista
   - Causa real del error 10054: AnyDesk usa el puerto 7070, el mismo que usaba
     Puente Remoto. En la PC con AnyDesk, las conexiones le llegaban a AnyDesk y

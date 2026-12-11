@@ -9,12 +9,12 @@ import threading
 import time
 
 from . import protocolo as P
-from .pantalla import Adaptador, Captura, Codificador, empaquetar_cuadro, escalar
+from .pantalla import Adaptador, Captura, Codificador, Escalador, empaquetar_cuadro
 from .plataforma import carpeta_recibidos, crear_entrada, espacio_libre
 from .registro import auditar
 
 log = logging.getLogger("puente.anfitrion")
-EN_VUELO = 2
+EN_VUELO = 3              # cuadros enviados sin confirmar (el visor confirma al recibirlos)
 LATIDO_CADA = 2.0
 MONITOR_POR_DEFECTO = [{"left": 0, "top": 0, "width": 1920, "height": 1080},
                        {"left": 0, "top": 0, "width": 1920, "height": 1080}]
@@ -63,6 +63,7 @@ class SesionAnfitrion:
         self._lock = threading.Lock()
         self._vuelo = threading.Semaphore(EN_VUELO)
         self._adaptador = Adaptador()
+        self._despertar = threading.Event()     # hay entrada del visor: capturar ya
         self.monitores = MONITOR_POR_DEFECTO
         self._teclas_abajo, self._botones_abajo = set(), set()
         self._archivo = None
@@ -208,7 +209,7 @@ class SesionAnfitrion:
 
     # ================================================================ video
     def _bucle_video(self):
-        cap, cod, version = None, Codificador(), -1
+        cap, cod, esc, version = None, Codificador(), Escalador(), -1
         ultimo_envio, ultimo_cursor = 0.0, None
         while self.activo:
             if not self._vuelo.acquire(timeout=1.0):
@@ -223,6 +224,7 @@ class SesionAnfitrion:
                 if version != self._version_params:
                     version = self._version_params
                     cod.reiniciar()
+                    esc.reiniciar()
             auto = prm["calidad"] == 0
             calidad = self._adaptador.calidad if auto else prm["calidad"]
             fps = self._adaptador.fps if auto else prm["fps"]
@@ -241,13 +243,13 @@ class SesionAnfitrion:
                 self._vuelo.release()
                 time.sleep(0.5)
                 continue
-            img = escalar(img, prm["max_w"], prm["max_h"])
+            img = esc.escalar(img, prm["max_w"], prm["max_h"])
             rects, completo = cod.codificar(img, calidad)
             cursor = self._cursor_normalizado(prm["monitor"])
             ahora = time.monotonic()
             if not rects and cursor == ultimo_cursor and ahora - ultimo_envio < LATIDO_CADA:
                 self._vuelo.release()
-                time.sleep(1.0 / max(1, fps))
+                self._esperar(1.0 / max(1, fps))
                 continue
             try:
                 self.canal.enviar(P.T_CUADRO, empaquetar_cuadro(img.width, img.height, rects,
@@ -260,11 +262,16 @@ class SesionAnfitrion:
                 break
             self.cuadros += 1
             ultimo_envio, ultimo_cursor = ahora, cursor
-            resto = 1.0 / max(1, fps) - (time.monotonic() - inicio)
-            if resto > 0:
-                time.sleep(resto)
+            self._esperar(1.0 / max(1, fps) - (time.monotonic() - inicio))
         if cap:
             cap.cerrar()
+
+    def _esperar(self, segundos):
+        """Espera hasta el próximo cuadro, pero si el visor mueve el mouse o hace
+        clic, captura enseguida (para que la respuesta se vea sin demora)."""
+        if segundos > 0:
+            self._despertar.wait(segundos)
+        self._despertar.clear()
 
     def _revisar_inactividad(self):
         minutos = self.cfg["inactividad_min"]
@@ -328,6 +335,8 @@ class SesionAnfitrion:
                 if self.permisos["control"]:
                     self._revisar_bloqueo()
                     self._entrada(tipo, datos)
+                    if tipo != P.T_MOV:
+                        self._despertar.set()
             elif tipo == P.T_ACK:
                 n = struct.unpack("!H", datos)[0] if len(datos) == 2 else 1
                 self._adaptador.confirmados(n)

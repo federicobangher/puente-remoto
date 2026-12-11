@@ -114,7 +114,7 @@ def bucle_ack(s):
     def f():
         while s.activo:
             if s.nuevo:
-                s.confirmar_mostrado()
+                s.tomar_para_dibujar()
             time.sleep(0.01)
     threading.Thread(target=f, daemon=True).start()
 

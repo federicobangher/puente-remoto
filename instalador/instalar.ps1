@@ -9,7 +9,7 @@
 param([switch]$Silencioso, [switch]$Abrir, [switch]$Minimizado, [string]$ArchivoEstado = '')
 
 $ErrorActionPreference = 'Continue'
-$version = '2.4.2'
+$version = '2.5.0'
 $raiz = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $destino = Join-Path $env:LOCALAPPDATA 'Programs\PuenteRemoto'
 $registroInst = Join-Path $env:TEMP 'PuenteRemoto_instalacion.log'

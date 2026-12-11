@@ -92,7 +92,7 @@ class VentanaVisor(tk.Toplevel):
         sesion.iniciar()
         self._aplicar_permisos(sesion.permisos)
         self.after(50, self._pedir_tamano)
-        self.after(15, self._tick)
+        self.after(10, self._tick)
         self.focus_force()
         self.lienzo.focus_set()
 
@@ -199,40 +199,49 @@ class VentanaVisor(tk.Toplevel):
                     return
         except queue.Empty:
             pass
-        if self.sesion.nuevo:
-            self._dibujar()
+        self._dibujar()
         ahora = time.monotonic()
         if ahora - self._ult_clip > 1.0:
             self._ult_clip = ahora
             self._revisar_clip()
             self._actualizar_stats()
-        self.after(15, self._tick)
+        self.after(10, self._tick)
 
     def _dibujar(self):
-        s = self.sesion
-        with s.lock_imagen:
-            img = s.decod.imagen
-            cursor = s.decod.cursor
-            if img is None:
-                return
-            cw = max(1, self.lienzo.winfo_width())
-            ch = max(1, self.lienzo.winfo_height())
-            if img.width > cw or img.height > ch:
-                f = min(cw / img.width, ch / img.height)
-                mostrar = img.resize((max(1, int(img.width * f)), max(1, int(img.height * f))),
-                                     Image.BILINEAR)
-            else:
-                mostrar = img
-            if self._foto is not None and (self._foto.width(), self._foto.height()) == mostrar.size:
-                self._foto.paste(mostrar)
-            else:
-                self._foto = ImageTk.PhotoImage(mostrar)
-                self.lienzo.itemconfigure(self.item_img, image=self._foto)
-        s.confirmar_mostrado()
-        w, h = mostrar.size
+        datos = self.sesion.tomar_para_dibujar()
+        if datos is None:
+            return
+        trozo, zona, tam, cursor = datos
+        cw = max(1, self.lienzo.winfo_width())
+        ch = max(1, self.lienzo.winfo_height())
+        completo = zona == (0, 0) + tam
+        if tam[0] > cw or tam[1] > ch:
+            # más grande que la ventana (por ejemplo, justo después de achicarla): se achica acá
+            if not completo:
+                with self.sesion.lock_imagen:
+                    trozo = self.sesion.decod.imagen.copy()
+                completo = True
+            f = min(cw / tam[0], ch / tam[1])
+            trozo = trozo.resize((max(1, int(tam[0] * f)), max(1, int(tam[1] * f))), Image.BILINEAR)
+            tam = trozo.size
+        if self._foto is None or (self._foto.width(), self._foto.height()) != tam:
+            if not completo:
+                with self.sesion.lock_imagen:
+                    trozo = self.sesion.decod.imagen.copy()
+            self._foto = ImageTk.PhotoImage(trozo)
+            self.lienzo.itemconfigure(self.item_img, image=self._foto)
+        elif completo:
+            self._foto.paste(trozo)
+        else:
+            # sólo la parte que cambió: copiar la imagen entera a la ventana es lo más lento
+            parche = ImageTk.PhotoImage(trozo)
+            self.tk.call(str(self._foto), "copy", str(parche), "-to", zona[0], zona[1])
+            del parche
+        w, h = tam
         ox, oy = (cw - w) // 2, (ch - h) // 2
-        self._origen, self._tam_mostrado = (ox, oy), (w, h)
-        self.lienzo.coords(self.item_img, ox, oy)
+        if self._origen != (ox, oy) or self._tam_mostrado != (w, h):
+            self._origen, self._tam_mostrado = (ox, oy), (w, h)
+            self.lienzo.coords(self.item_img, ox, oy)
         self.lienzo.itemconfigure(self.item_texto, state="hidden")
         if cursor:
             cx, cy = ox + cursor[0] * w, oy + cursor[1] * h
