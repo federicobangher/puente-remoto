@@ -1,6 +1,15 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.4.1  (diciembre 2026) - Búsqueda de actualizaciones sin límite
+  - Corregido "No se pudo conectar con GitHub (rate limit exceeded)": la
+    búsqueda usaba la API de GitHub, que permite sólo 60 consultas por hora
+    por conexión a internet (compartidas por todas las PCs de la casa y el
+    Actualizador). Ahora busca por la página de GitHub, que no tiene ese
+    límite, y usa la API sólo si la página falla.
+  - Si igual GitHub limita las consultas, lo explica en castellano.
+  - 90 pruebas automáticas (antes 88).
+
 2.4.0  (diciembre 2026) - Siempre como administrador y error 10054 resuelto
   - Siempre como administrador (acceso total): el instalador crea tareas
     programadas con "máximos privilegios" y el programa se abre siempre así,

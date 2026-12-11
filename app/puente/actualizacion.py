@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -159,23 +160,96 @@ def verificar_firma(texto: str, archivo: str, version: str, sha256: str, claves:
 
 
 # ------------------------------------------------------------------ GitHub
-def _get(url: str, maximo: int = 2 * 1024 * 1024, timeout: float = 20) -> bytes:
-    if not (url.startswith("https://") or (API.startswith("http://127.0.0.1") and url.startswith(API))):
+# Se busca primero por la página web de GitHub (no tiene el límite de 60
+# consultas por hora de la API, que comparten todas las PCs de la casa y el
+# Actualizador) y, si falla, por la API.
+WEB = "https://github.com"
+RAW = "https://raw.githubusercontent.com"
+
+
+class _SinArchivo(ErrorActualizacion):
+    pass
+
+
+def _url_permitida(url: str) -> bool:
+    if url.startswith("https://"):
+        return True
+    # sólo las pruebas usan un servidor local
+    return any(b.startswith("http://127.0.0.1") and url.startswith(b) for b in (API, WEB, RAW))
+
+
+def _abrir(url: str, maximo: int, timeout: float, aceptar: str = "*/*"):
+    if not _url_permitida(url):
         raise ErrorActualizacion("Dirección de descarga no segura")
-    pedido = urllib.request.Request(url, headers={"User-Agent": f"PuenteRemoto/{VERSION}",
-                                                  "Accept": "application/vnd.github+json"})
+    pedido = urllib.request.Request(url, headers={"User-Agent": f"PuenteRemoto/{VERSION}", "Accept": aceptar})
     try:
         with urllib.request.urlopen(pedido, timeout=timeout) as r:
+            final = r.geturl()
             datos = r.read(maximo + 1)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise _SinArchivo("No existe")
+        if e.code in (403, 429):
+            raise ErrorActualizacion("GitHub limitó las consultas por un rato (demasiadas búsquedas "
+                                     "desde esta conexión). Probá de nuevo en una hora.")
+        raise ErrorActualizacion(f"GitHub respondió con un error ({e.code})")
     except OSError as e:
         raise ErrorActualizacion(f"No se pudo conectar con GitHub ({getattr(e, 'reason', e)})")
+    if not _url_permitida(final):
+        raise ErrorActualizacion("GitHub redirigió a una dirección no segura")
     if len(datos) > maximo:
         raise ErrorActualizacion("La respuesta es demasiado grande")
-    return datos
+    return datos, final
 
 
-def buscar():
-    """Devuelve la info de la última versión publicada, o None si no hay nada nuevo."""
+def _get(url: str, maximo: int = 2 * 1024 * 1024, timeout: float = 20) -> bytes:
+    return _abrir(url, maximo, timeout, "application/vnd.github+json")[0]
+
+
+def _info(version, notas, pagina, url_zip, url_sha, url_firma):
+    info = {"version": version, "nueva": es_mas_nueva(version), "notas": (notas or "")[:4000],
+            "pagina": pagina, "archivo": f"PuenteRemoto-{version}.zip",
+            "url_zip": url_zip, "url_sha": url_sha, "url_firma": url_firma}
+    info["firmada"] = bool(url_firma)
+    return info
+
+
+def notas_de_cambios(texto: str, version: str) -> str:
+    """La sección de esa versión en CAMBIOS.txt."""
+    salida, dentro = [], False
+    for linea in texto.lstrip("\ufeff").replace("\r\n", "\n").split("\n"):
+        if re.match(r"^\d+\.\d+\.\d+\s", linea):
+            if dentro:
+                break
+            dentro = linea.startswith(version + " ")
+        if dentro:
+            salida.append(linea)
+    return "\n".join(salida).strip()
+
+
+def _buscar_web():
+    _datos, final = _abrir(f"{WEB}/{REPO}/releases/latest", 4 * 1024 * 1024, 20, "text/html")
+    m = re.search(r"/releases/tag/v?([0-9.]+)/?$", final.split("?")[0])
+    version = m.group(1) if m else ""
+    if not tupla_version(version):
+        raise ErrorActualizacion("No se encontró la última versión en GitHub")
+    base = f"{WEB}/{REPO}/releases/download/v{version}"
+    nombre = f"PuenteRemoto-{version}.zip"
+    url_firma = f"{base}/{nombre}.firma"
+    try:
+        _abrir(url_firma, 8192, 20)
+    except _SinArchivo:
+        url_firma = None
+    try:
+        notas = notas_de_cambios(_abrir(f"{RAW}/{REPO}/v{version}/CAMBIOS.txt", 512 * 1024, 20)[0]
+                                 .decode("utf-8", "replace"), version)
+    except ErrorActualizacion:
+        notas = ""
+    return _info(version, notas or f"Puente Remoto {version}", f"{WEB}/{REPO}/releases/tag/v{version}",
+                 f"{base}/{nombre}", f"{base}/{nombre}.sha256", url_firma)
+
+
+def _buscar_api():
     try:
         rel = json.loads(_get(f"{API}/repos/{REPO}/releases/latest").decode("utf-8"))
     except ValueError:
@@ -186,18 +260,24 @@ def buscar():
     archivos = {a.get("name"): a.get("browser_download_url") for a in rel.get("assets", [])
                 if isinstance(a, dict)}
     nombre = f"PuenteRemoto-{version}.zip"
-    info = {
-        "version": version,
-        "nueva": es_mas_nueva(version),
-        "notas": str(rel.get("body") or "")[:4000],
-        "pagina": str(rel.get("html_url") or f"https://github.com/{REPO}/releases"),
-        "archivo": nombre,
-        "url_zip": archivos.get(nombre),
-        "url_sha": archivos.get(nombre + ".sha256"),
-        "url_firma": archivos.get(nombre + ".firma"),
-    }
-    info["firmada"] = bool(info["url_firma"])
-    return info
+    return _info(version, str(rel.get("body") or ""),
+                 str(rel.get("html_url") or f"https://github.com/{REPO}/releases"),
+                 archivos.get(nombre), archivos.get(nombre + ".sha256"), archivos.get(nombre + ".firma"))
+
+
+def buscar():
+    """Devuelve la info de la última versión publicada (con 'nueva' True/False)."""
+    try:
+        return _buscar_web()
+    except ErrorActualizacion as e:
+        log.info("Búsqueda por la página de GitHub falló (%s); se usa la API", e)
+        primero = e
+    try:
+        return _buscar_api()
+    except ErrorActualizacion as e:
+        if "No se pudo conectar" in str(primero):
+            raise primero                   # sin internet: ese es el motivo real
+        raise e
 
 
 def puede_instalarse_sola(info) -> (bool, str):
@@ -226,7 +306,7 @@ def descargar_y_verificar(info, progreso=lambda hecho, total: None) -> str:
     ruta = os.path.join(destino, info["archivo"])
     sha = hashlib.sha256()
     pedido = urllib.request.Request(info["url_zip"], headers={"User-Agent": f"PuenteRemoto/{VERSION}"})
-    if not (info["url_zip"].startswith("https://") or info["url_zip"].startswith(API)):
+    if not _url_permitida(info["url_zip"]):
         raise ErrorActualizacion("Dirección de descarga no segura")
     try:
         with urllib.request.urlopen(pedido, timeout=60) as r, open(ruta, "wb") as f:

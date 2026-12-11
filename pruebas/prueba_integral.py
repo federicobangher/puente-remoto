@@ -190,44 +190,72 @@ def prueba_actualizacion():
     nueva = "99.0.0"
     nombre_n = f"PuenteRemoto-{nueva}.zip"
     archivos = {nombre_n: datos_zip, nombre_n + ".sha256": f"{sha}  {nombre_n}\n".encode()}
-    estado = {"firma": None}
+    estado = {"firma": None, "api": 200, "web": 200}
+    repo = "/" + A.REPO
 
     class Manejador(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
-        def do_GET(self):
-            base = f"http://127.0.0.1:{self.server.server_port}"
-            if self.path.endswith("/releases/latest"):
-                assets = [{"name": n, "browser_download_url": f"{base}/d/{n}"} for n in archivos]
-                if estado["firma"]:
-                    assets.append({"name": nombre_n + ".firma", "browser_download_url": f"{base}/d/{nombre_n}.firma"})
-                cuerpo = json.dumps({"tag_name": "v" + nueva, "body": "Novedades", "assets": assets,
-                                     "html_url": base}).encode()
-            elif self.path.startswith("/d/"):
-                n = self.path[3:]
-                cuerpo = estado["firma"].encode() if n.endswith(".firma") else archivos.get(n)
-                if cuerpo is None:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-            self.send_response(200)
+        def responder(self, codigo, cuerpo=b"", extra=()):
+            self.send_response(codigo)
+            for k, v in extra:
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(cuerpo)))
             self.end_headers()
             self.wfile.write(cuerpo)
 
+        def do_GET(self):
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            descarga = f"{repo}/releases/download/v{nueva}/"
+            if self.path == f"/repos{repo}/releases/latest":                 # API
+                if estado["api"] != 200:
+                    return self.responder(estado["api"], b'{"message":"API rate limit exceeded"}')
+                assets = [{"name": n, "browser_download_url": f"{base}{descarga}{n}"} for n in archivos]
+                if estado["firma"]:
+                    assets.append({"name": nombre_n + ".firma",
+                                   "browser_download_url": f"{base}{descarga}{nombre_n}.firma"})
+                return self.responder(200, json.dumps({"tag_name": "v" + nueva, "body": "Novedades",
+                                                       "assets": assets, "html_url": base}).encode())
+            if self.path == f"{repo}/releases/latest":                       # página web
+                if estado["web"] != 200:
+                    return self.responder(estado["web"])
+                return self.responder(302, extra=[("Location", f"{base}{repo}/releases/tag/v{nueva}")])
+            if self.path == f"{repo}/releases/tag/v{nueva}":
+                return self.responder(200, b"<html>version</html>")
+            if self.path == f"{repo}/v{nueva}/CAMBIOS.txt":                   # raw
+                return self.responder(200, f"\ufeff{nueva}  (hoy) - Prueba\r\n  - Algo nuevo\r\n\r\n"
+                                           f"1.0.0  (antes)\r\n  - viejo\r\n".encode("utf-8"))
+            if self.path.startswith(descarga):
+                n = self.path[len(descarga):]
+                cuerpo = (estado["firma"].encode() if estado["firma"] else None) if n.endswith(".firma") \
+                    else archivos.get(n)
+                if cuerpo is None:
+                    return self.responder(404)
+                return self.responder(200, cuerpo)
+            self.responder(404)
+
     servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Manejador)
     threading.Thread(target=servidor.serve_forever, daemon=True).start()
-    A.API = f"http://127.0.0.1:{servidor.server_port}"
+    A.API = A.WEB = A.RAW = f"http://127.0.0.1:{servidor.server_port}"
     original = A.claves_de_firma
     A.claves_de_firma = lambda ruta=None: claves
     try:
+        estado["api"] = 403                                       # API sin consultas disponibles
         info = A.buscar()
-        ok(info["nueva"] and info["version"] == nueva and not info["firmada"], "encuentra la versión nueva")
+        ok(info["nueva"] and info["version"] == nueva and not info["firmada"]
+           and info["notas"].startswith(nueva) and "viejo" not in info["notas"],
+           "encuentra la versión nueva por la página de GitHub (sin usar la API)")
+        estado["api"], estado["web"] = 200, 500
+        info_api = A.buscar()
+        ok(info_api["version"] == nueva and info_api["url_zip"], "si la página falla, usa la API")
+        estado["api"] = 403
+        try:
+            A.buscar()
+            ok(False, "límite")
+        except A.ErrorActualizacion as e:
+            ok("limitó" in str(e) and "rate limit" not in str(e), f"límite de GitHub explicado: {e}")
+        estado["api"], estado["web"] = 403, 200
         puede, motivo = A.puede_instalarse_sola(info)
         ok(not puede and "firmada" in motivo, f"sin firma no se instala sola: {motivo}")
         try:

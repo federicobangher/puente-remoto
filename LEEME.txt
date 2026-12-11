@@ -163,7 +163,7 @@ ACTUALIZAR Y DESINSTALAR
 
 7. PRUEBAS
 ----------
-  La carpeta "pruebas" tiene la batería automática (88 verificaciones):
+  La carpeta "pruebas" tiene la batería automática (90 verificaciones):
       %LOCALAPPDATA%\Programs\PuenteRemoto\venv\Scripts\python.exe pruebas\prueba_integral.py
 
 --------------------------------------------------------------
