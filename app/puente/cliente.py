@@ -308,22 +308,30 @@ class SesionVisor:
                     self.canal.enviar_json(P.T_SALIR, {"motivo": ""})
                 except Exception:
                     pass
-                self.canal.cerrar()
+                self._cerrar_ordenado()
             return
         self._terminar(motivo, avisar=True)
+
+    def _cerrar_ordenado(self):
+        """Cierre ordenado en segundo plano (no traba la ventana): en Windows un
+        cierre de golpe puede borrar el aviso de fin, y el otro equipo lo tomaría
+        como un corte de red (no renovaría la contraseña)."""
+        threading.Thread(target=self.canal.cerrar_suave, args=(1.5,), daemon=True, name="cierre").start()
 
     def _terminar(self, motivo, avisar=False):
         if not self.activo:
             return
         self.activo = False
         self.motivo_fin = motivo
+        self._control.put((None, None))
         if avisar:
             try:
                 self.canal.enviar_json(P.T_SALIR, {"motivo": ""})
             except Exception:
                 pass
-        self._control.put((None, None))
-        self.canal.cerrar()
+            self._cerrar_ordenado()
+        else:
+            self.canal.cerrar()
         auditar("sesion_saliente_fin", destino=self.id_remoto or self.nombre, motivo=motivo,
                 duracion_s=int(time.time() - self.inicio))
         if self.al_fin:

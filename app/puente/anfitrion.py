@@ -177,7 +177,12 @@ class SesionAnfitrion:
                 self.canal.enviar_json(P.T_SALIR, {"motivo": motivo, "reconectar": reconectar})
             except Exception:
                 pass
-        self.canal.cerrar()
+            # cierre ordenado en segundo plano: en Windows un cierre de golpe puede
+            # borrar el aviso de fin y el otro lo tomaría como un corte de red
+            threading.Thread(target=self.canal.cerrar_suave, args=(1.5,), daemon=True,
+                             name="cierre").start()
+        else:
+            self.canal.cerrar()
         self._cerrar_archivo(borrar=True)
         for _ in range(EN_VUELO):
             self._vuelo.release()

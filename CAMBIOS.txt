@@ -8,6 +8,10 @@ Herramienta creada por Federico Bangher
     Actualizador). Ahora busca por la página de GitHub, que no tiene ese
     límite, y usa la API sólo si la página falla.
   - Si igual GitHub limita las consultas, lo explica en castellano.
+  - Fin de sesión con cierre ordenado en los dos equipos: en Windows, al
+    cortar la sesión a veces se perdía el aviso de fin y el otro equipo lo
+    tomaba como un corte de red (no renovaba la contraseña temporal y dejaba
+    abierta la reconexión). Corregido.
   - 90 pruebas automáticas (antes 88).
 
 2.4.0  (diciembre 2026) - Siempre como administrador y error 10054 resuelto
