@@ -13,6 +13,10 @@ import threading
 import time
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
+# La consola de Windows usa cp1252: que nunca falle un print por un carácter raro
+for _flujo in (sys.stdout, sys.stderr):
+    if hasattr(_flujo, "reconfigure"):
+        _flujo.reconfigure(encoding="utf-8", errors="replace")
 sys.path.insert(0, os.path.join(AQUI, "..", "app"))
 RELAY = os.path.join(AQUI, "..", "servidor_relay", "relay.py")
 

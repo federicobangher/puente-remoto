@@ -22,6 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
   LIBRERIAS: cryptography==51.0.1 mss==10.2.0 pillow==13.0.0 numpy==2.5.5 spake2==0.9 pystray==0.19.5 six==1.17.0
 
 jobs:
