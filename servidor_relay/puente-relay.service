@@ -1,0 +1,30 @@
+[Unit]
+Description=Servidor intermediario de Puente Remoto 2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=puenterelay
+Group=puenterelay
+EnvironmentFile=/opt/puente-relay/relay.env
+ExecStart=/usr/bin/python3 /opt/puente-relay/relay.py --puerto 7075 --archivo-ids /var/lib/puente-relay/ids_registrados.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+StateDirectory=puente-relay
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

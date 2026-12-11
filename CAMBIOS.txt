@@ -1,0 +1,103 @@
+﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
+Herramienta creada por Federico Bangher
+
+2.3.0  (diciembre 2026) - GitHub, actualización y desinstalación
+  - El proyecto se publica en GitHub (federicobangher/puente-remoto): cada
+    versión que llega a main la prueba GitHub en Linux y en Windows real, arma
+    la versión portable y la publica sola, con sus SHA-256.
+  - Actualización desde el programa: menú Más > Buscar actualizaciones (y en el
+    ícono junto al reloj). Muestra las novedades y la instala con un clic.
+  - Actualización automática: busca al rato de abrir y cada 6 horas; si la
+    versión está FIRMADA y no hay sesiones, se instala sola y se vuelve a abrir
+    (se puede desactivar en Configuración > General o por política).
+  - Firma propia de las versiones (el mismo sistema que Actualizador):
+    Firmar.cmd en la PC de Fede firma cada versión con una clave RSA-3072 que
+    nunca sale de esa PC. Si el programa trae claves de firma, sólo se
+    actualiza solo con versiones firmadas: aunque alguien entrara a la cuenta
+    de GitHub, no podría hacer que los equipos instalen algo falso.
+  - Desinstalar desde el programa: menú Más > Desinstalar Puente Remoto
+    (pregunta si borrar también la configuración, ID e historial).
+  - Políticas nuevas: actualizacion_automatica, permitir_actualizar,
+    permitir_desinstalar.
+  - 78 pruebas automáticas (antes 64): actualización con firmas válidas, sin
+    firmar, de otra versión, de otra clave, archivos alterados y .zip
+    maliciosos; empaquetado.
+
+2.2.0  (diciembre 2026) - Control que no se pierde
+  - Detecta cuando Windows bloquea el control porque en el otro equipo hay
+    una ventana abierta como administrador (instaladores, etc.). Lo avisa en
+    las dos pantallas en lugar de quedarse "sin responder".
+  - Nuevo "Reiniciar como administrador" (ventana principal, cartel rojo e
+    ícono junto al reloj): el equipo se reabre con permisos de administrador,
+    conserva la misma contraseña y el que controla se reconecta solo, sin
+    tener que aceptar de nuevo.
+  - Reconexión automática: si se corta la conexión, el visor reintenta solo
+    durante ~1,5 minutos (botón "Reintentar ahora"). Tras un corte, la
+    contraseña no cambia y el mismo equipo vuelve a entrar sin pedir aceptar
+    (por 2 minutos; cualquier otro equipo sí tiene que ser aceptado).
+  - Corregido: después de reiniciar el programa, el puerto 7070 podía quedar
+    "en uso" (protección de puerto exclusivo de Windows). Ahora se abre igual,
+    reintenta solo y hay botón "Reintentar conexión". Si otro programa ocupa
+    el puerto, muestra cuál.
+  - Corregido: cancelar una reconexión dejaba al otro equipo "ocupado".
+  - 64 pruebas automáticas (antes 51) y prueba de interfaz ampliada.
+
+2.1.0  (diciembre 2026) - Ícono junto al reloj
+  - Ícono en el área de notificación (junto al reloj). Clic: abre el programa.
+    Menú: copiar ID y contraseña, nueva contraseña, ver quién está conectado,
+    permitir/quitar mouse y teclado, cortar la sesión, historial,
+    configuración y salir.
+  - El ícono cambia (punto rojo) mientras alguien controla el equipo, y
+    avisa con notificaciones de Windows: conexión, fin de sesión, archivos.
+  - Al cerrar la ventana el programa sigue funcionando junto al reloj
+    (se puede desactivar en Configuración > General).
+  - "Iniciar con Windows" arranca sólo con el ícono, sin abrir la ventana.
+  - Si el programa ya está abierto y se abre de nuevo, muestra la ventana
+    existente en lugar de un aviso.
+  - Al salir con el acceso desatendido activado, pide confirmación.
+  - Nueva dependencia verificada con hash: pystray 0.19.5 (y six).
+
+2.0.1  (diciembre 2026) - Instalador: Python
+  - Busca TODAS las versiones de Python instaladas (lanzador py, registro de
+    Windows, carpetas comunes y PATH) y usa la más nueva que sirva.
+    Antes sólo aceptaba 3.12/3.13 y no veía, por ejemplo, Python 3.14.
+  - Si no hay ninguno, consulta en python.org cuál es la última versión
+    estable y la instala (verificando su firma digital). Plan B: winget.
+  - Soporta Python 3.12, 3.13, 3.14 y 3.15 (librerías con hashes para todas).
+  - Si el entorno del programa se había armado con otro Python, se rehace
+    automáticamente con el elegido.
+  - Probado con Python 3.14 y 3.15 (51/51 pruebas e interfaz con Tk 9).
+
+2.0.0  (diciembre 2026) - Auditoría completa y versión empresarial
+  Seguridad
+  - Autenticación SPAKE2: la contraseña nunca viaja y no se puede atacar con
+    diccionario aunque alguien intercepte la conexión.
+  - Identidad Ed25519 por equipo, firma del saludo, huella de seguridad visible
+    y aviso si la identidad de un equipo conocido cambia.
+  - Re-clave al terminar la autenticación (claves atadas a X25519 + contraseña).
+  - Secretos guardados con DPAPI de Windows.
+  - Permisos por sesión: control, portapapeles y archivos; el que es
+    controlado puede quitar el control en cualquier momento.
+  - Archivos con límite de tamaño, control de espacio y verificación SHA-256.
+  - Registro de auditoría con cadena de hashes (detecta alteraciones).
+  - Política administrada (%ProgramData%\PuenteRemoto\politica.json).
+  - Servidor intermediario: TLS con huella fijada, desafío-respuesta, IDs
+    atados a la identidad, límites y sandbox de systemd.
+  - Dependencias con versión exacta y hash SHA-256; Python verificado por firma.
+  - La contraseña temporal cambia después de cada sesión.
+  - Corte opcional por inactividad.
+  Errores corregidos
+  - El equipo podía quedar "ocupado" para siempre si fallaba la captura
+    durante el saludo o si se rechazaba una conexión.
+  - Varias condiciones de carrera y errores silenciados.
+  - Contador de conexiones del servidor intermediario.
+  Rendimiento
+  - Calidad automática según la conexión; comparación de imagen más rápida.
+  Interfaz
+  - Libreta con favoritos, historial de auditoría, diálogo de permisos,
+    cartel con tiempo de sesión, modo "sólo ver", capturas de pantalla.
+  - Instalación silenciosa (INSTALAR.bat /S) y desinstalación silenciosa.
+  Nota: la versión 2 no se conecta con la 1. La contraseña fija hay que
+  volver a cargarla (la configuración e ID se conservan).
+
+1.0.0  (diciembre 2026) - Primera versión.

@@ -1,0 +1,33 @@
+﻿SERVIDOR INTERMEDIARIO DE PUENTE REMOTO 2
+Herramienta creada por Federico Bangher
+
+Sirve para conectarse a PCs que están en otras redes (por internet).
+
+INSTALACIÓN EN RASPBERRY PI / LINUX (queda como servicio)
+    bash instalar_relay.sh            (genera una clave al azar)
+    bash instalar_relay.sh MiClave    (o elegís vos la clave)
+
+  Al terminar muestra: IP, puerto, CLAVE y HUELLA TLS. Guardalos.
+  En el router: redirigí el puerto TCP 7075 a la IP de la Pi.
+  En cada PC (o en la política de la empresa): dirección, puerto 7075,
+  clave, "Usar TLS" y la huella TLS.
+
+    Estado:    systemctl status puente-relay
+    Registro:  journalctl -u puente-relay -f
+    Cambiar la clave: bash instalar_relay.sh NuevaClave
+
+PROBARLO A MANO (Linux o Windows, con Python 3.8+ y 'cryptography')
+    python3 relay.py --puerto 7075 --clave MiClave
+    python3 relay.py --puerto 7075 --clave MiClave --cert cert.pem --clave-tls clave.pem
+
+SEGURIDAD
+  - El contenido viaja cifrado de punta a punta: el servidor NO puede
+    ver la pantalla, el teclado, los archivos ni las contraseñas.
+  - Con TLS además se ocultan los IDs y metadatos.
+  - La clave del servidor nunca viaja: se usa desafío-respuesta.
+  - Cada ID queda atado a la identidad (Ed25519) de la PC que lo
+    registró primero: nadie puede "robarse" un ID.
+  - Si reinstalás Puente Remoto en una PC y cambia su identidad, borrá
+    su línea en /var/lib/puente-relay/ids_registrados.json y reiniciá
+    el servicio (sudo systemctl restart puente-relay).
+  - El servicio corre con un usuario propio y sandbox de systemd.

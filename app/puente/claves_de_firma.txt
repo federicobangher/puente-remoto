@@ -1,0 +1,5 @@
+# Claves públicas que firman las versiones de Puente Remoto. Viajan DENTRO del programa: cada equipo se
+# actualiza solo únicamente con versiones firmadas por una de estas claves. La privada está sólo en la PC
+# de quien firma (Firmar.cmd); la primera vez que se ejecuta, agrega acá su clave pública.
+# Formato: identificador (16 hex: SHA-256 del módulo)  módulo-base64  exponente-base64  comentario
+# Mientras no haya ninguna, las versiones se instalan comprobando sólo el SHA-256 publicado.

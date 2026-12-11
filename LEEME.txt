@@ -1,0 +1,164 @@
+﻿==============================================================
+  PUENTE REMOTO 2.3 - Control remoto seguro de PCs con Windows
+  Herramienta creada por Federico Bangher
+==============================================================
+
+QUÉ ES
+------
+Ver y manejar otra PC (mouse y teclado) desde la tuya, como AnyDesk o
+TeamViewer, con seguridad de nivel empresarial:
+
+  - Todo cifrado de punta a punta (AES-256-GCM, claves nuevas en cada
+    sesión con X25519).
+  - Las contraseñas nunca viajan por la red (SPAKE2): aunque alguien
+    intercepte la conexión no puede averiguarlas.
+  - Cada equipo tiene una identidad propia y una "huella de seguridad".
+    Si un equipo conocido cambia de identidad, el programa avisa.
+  - El que es controlado decide qué se permite (mouse y teclado,
+    portapapeles, archivos), ve siempre un cartel rojo con el tiempo de
+    sesión y puede quitar el control o cortar en cualquier momento.
+  - Historial de auditoría que no se puede alterar sin que se note.
+  - Configuración administrada por la empresa (política).
+
+
+1. INSTALAR
+-----------
+  1) Descomprimí el .7z en una carpeta.
+  2) Doble clic en INSTALAR.bat y aceptá el permiso de administrador
+     (para el firewall y la carpeta de políticas).
+  3) El instalador busca todos los Python que tengas y usa el más nuevo
+     (3.12 a 3.15, 64 bits). Si no tenés ninguno, instala la ÚLTIMA versión
+     estable de python.org (verificando su firma digital). Las librerías
+     se instalan con versión exacta y verificación SHA-256.
+
+  Instalación silenciosa (para muchas PCs, como administrador):
+      INSTALAR.bat /S          (código de salida 0 = correcto)
+  Registro de la instalación: %TEMP%\PuenteRemoto_instalacion.log
+
+  Se instala en:   %LOCALAPPDATA%\Programs\PuenteRemoto
+  Datos y claves:  %APPDATA%\PuenteRemoto   (protegidos con DPAPI)
+  Registros:       %APPDATA%\PuenteRemoto\registros
+  Desinstalar:     menú Inicio > Puente Remoto > Desinstalar
+                   (silencioso: desinstalar.ps1 -Silencioso)
+
+  Versión portable (sin instalar en la otra PC): después de instalar,
+  ejecutá CREAR_EXE_PORTABLE.bat. Arma PuenteRemoto_portable.zip.
+
+  Si ya tenías la versión 1: se conservan tu ID, tu configuración y tus
+  equipos recientes. La contraseña fija hay que volver a cargarla.
+  Las dos versiones no se conectan entre sí: actualizá todas las PCs.
+
+
+2. USARLO
+---------
+  Para que te ayuden: pasá tu ID y la contraseña temporal. Al conectarse
+  vas a ver quién es y podés elegir qué le permitís. Arriba de la
+  pantalla aparece un cartel rojo con "Permitir mouse y teclado" y
+  "Desconectar". La contraseña cambia después de cada sesión.
+
+  Para controlar otra PC: escribí su ID (o IP en tu red), la contraseña
+  y "Conectar". La pestaña "Libreta" guarda los equipos (marcá ★ los
+  favoritos); "En mi red" busca PCs con el programa abierto.
+  La primera vez que te conectás a un equipo se guarda su huella. Si
+  alguna vez aparece "la identidad del equipo cambió", NO aceptes hasta
+  confirmar con la otra persona la huella que ve en su pantalla.
+
+  En la ventana remota: Monitor, Calidad (Automática se adapta sola a la
+  conexión), Más (teclas especiales, captura de pantalla, portapapeles),
+  Enviar archivos (llegan a Descargas\Puente Remoto y se verifican),
+  Completa (pantalla completa). Abajo se ve el candado y la huella.
+
+  Historial: todas las conexiones, rechazos, contraseñas incorrectas,
+  archivos y cambios de configuración. "Verificar integridad" confirma
+  que nadie lo modificó.
+
+
+ACTUALIZAR Y DESINSTALAR
+  Puente Remoto se publica en GitHub:
+      https://github.com/federicobangher/puente-remoto/releases
+  - Se actualiza solo: busca versiones nuevas al rato de abrir y cada 6 horas.
+    Si la versión está firmada por su autor y no hay sesiones abiertas, se
+    instala sola y se vuelve a abrir (Configuración > General para apagarlo).
+  - A mano: menú Más > Buscar actualizaciones (o desde el ícono del reloj).
+  - Desinstalar: menú Más > Desinstalar Puente Remoto (o desde
+    Configuración de Windows > Aplicaciones instaladas).
+  - La versión portable (.exe) avisa de las versiones nuevas; se descargan
+    desde la página de GitHub.
+
+
+ÍCONO JUNTO AL RELOJ
+  Puente Remoto queda como ícono junto al reloj de Windows. Clic: abre la
+  ventana. Clic derecho: copiar ID o contraseña, nueva contraseña, quitar
+  el mouse y teclado o cortar la sesión, historial, configuración y salir.
+  Cuando alguien te está controlando el ícono muestra un punto rojo.
+  Cerrar la ventana NO cierra el programa (sigue recibiendo conexiones):
+  para cerrarlo usá "Salir" en el menú del ícono.
+  Windows 11 suele esconder los íconos nuevos detrás de la flechita "^".
+  Para dejarlo siempre visible: Configuración de Windows > Personalización
+  > Barra de tareas > Otros iconos de la bandeja del sistema > activar
+  "Puente Remoto" (o arrastrarlo desde la flechita hasta la barra).
+
+
+3. POR INTERNET (servidor intermediario propio)
+-----------------------------------------------
+  En la misma red no hace falta nada. Entre redes distintas se usa tu
+  propio servidor (por ejemplo tu Raspberry Pi):
+    1) Copiá la carpeta servidor_relay a la Pi y ejecutá:
+           bash instalar_relay.sh
+       Te muestra la CLAVE y la HUELLA TLS.
+    2) En el router redirigí el puerto TCP 7075 a la Pi.
+    3) En cada PC: Configuración > Red e internet: dirección pública (o
+       dominio, por ejemplo DuckDNS), puerto 7075, clave, "Usar TLS" y la
+       huella TLS.
+  El servidor no puede ver nada del contenido: va cifrado de punta a punta.
+
+
+4. ACCESO DESATENDIDO (tus propias PCs)
+---------------------------------------
+  Configuración > Acceso desatendido. La contraseña fija debe tener al
+  menos 10 caracteres con letras y números. Marcá también "Iniciar con
+  Windows" (pestaña General). Con la contraseña fija se entra sin que
+  nadie acepte, con los permisos por defecto de la pestaña Seguridad.
+
+
+5. PARA EMPRESAS: POLÍTICA ADMINISTRADA
+---------------------------------------
+  Un administrador puede fijar opciones que el usuario no puede cambiar,
+  creando el archivo:
+      %ProgramData%\PuenteRemoto\politica.json
+  (el instalador deja esa carpeta escribible sólo por administradores).
+  Ver politica_ejemplo.json. Opciones disponibles:
+    organizacion, relay_host, relay_puerto, relay_clave, relay_tls,
+    relay_huella_tls, escucha_lan, puerto, pedir_confirmacion,
+    permitir_desatendido, permitir_archivos, permitir_portapapeles,
+    permitir_control_saliente, renovar_tras_sesion, inactividad_min,
+    max_archivo_mb, min_largo_clave_fija, actualizacion_automatica,
+    permitir_actualizar, permitir_desinstalar
+  Lo que fija la política aparece con 🔒 en la configuración.
+
+
+6. LÍMITES (cosas de Windows)
+-----------------------------
+  - Ctrl+Alt+Supr no se puede enviar (usá Ctrl+Shift+Esc del menú Más).
+  - La pantalla de bloqueo y las ventanas de UAC no se ven (escritorio
+    protegido de Windows). Para eso hace falta un servicio de Windows
+    (posible mejora futura).
+  - Programas abiertos como administrador (instaladores, etc.): Windows no
+    deja que un programa común los maneje. Si pasa, el visor muestra un aviso
+    rojo; en la otra PC hay que tocar "Reiniciar como administrador" (en el
+    cartel rojo, en la ventana o en el ícono junto al reloj). La conexión se
+    recupera sola, con la misma contraseña.
+  - Si se corta la conexión, el visor reintenta solo durante ~1,5 minutos.
+  - No transmite sonido. Los archivos van del que controla al controlado.
+  - Firewall: reglas sólo para redes Privadas/Dominio. Si tu red figura
+    como Pública, cambiala a Privada o usá el servidor intermediario.
+  Puertos: 7070 TCP (red local), 7071 UDP (búsqueda), 7075 TCP (servidor).
+
+
+7. PRUEBAS
+----------
+  La carpeta "pruebas" tiene la batería automática (78 verificaciones):
+      %LOCALAPPDATA%\Programs\PuenteRemoto\venv\Scripts\python.exe pruebas\prueba_integral.py
+
+--------------------------------------------------------------
+Herramienta creada por Federico Bangher

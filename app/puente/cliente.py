@@ -1,0 +1,312 @@
+"""Lado del visor (el que controla): conexión, envío y recepción."""
+import hashlib
+import json
+import logging
+import os
+import queue
+import socket
+import struct
+import threading
+import time
+
+from . import protocolo as P
+from .identidad import EquiposConocidos, huella
+from .pantalla import Decodificador
+from .red import (buscar_equipos, conectar_directo, conectar_por_relay, es_id,
+                  separar_host_puerto)
+from .registro import auditar
+
+log = logging.getLogger("puente.cliente")
+TROZO_ARCHIVO = 256 * 1024
+
+
+def abrir_conexion(destino: str, cfg, avisar=lambda texto: None):
+    """Encuentra el equipo y devuelve (socket, id_destino o '')."""
+    destino = destino.strip()
+    if not destino:
+        raise P.ErrorProtocolo("Escribí el ID o la IP del equipo")
+    if es_id(destino):
+        id_dest = destino.replace(" ", "").replace("-", "")
+        if id_dest == cfg["id"]:
+            raise P.ErrorProtocolo("Ese es el ID de este mismo equipo")
+        avisar("Buscando en la red local…")
+        for eq in buscar_equipos(0.8):
+            if str(eq.get("id")) == id_dest:
+                try:
+                    avisar(f"Conectando a {eq['ip']}…")
+                    return conectar_directo(eq["ip"], int(eq["puerto"])), id_dest
+                except OSError:
+                    break
+        if cfg["relay_host"]:
+            avisar("Conectando por el servidor intermediario…")
+            try:
+                return conectar_por_relay(cfg, id_dest), id_dest
+            except OSError:
+                raise P.ErrorProtocolo("No se pudo contactar al servidor intermediario")
+        raise P.ErrorProtocolo("No se encontró ese ID en la red local.\n"
+                               "Para conectarte por internet configurá el servidor intermediario.")
+    host, puerto = separar_host_puerto(destino, 7070)
+    avisar(f"Conectando a {host}:{puerto}…")
+    try:
+        return conectar_directo(host, puerto), ""
+    except socket.timeout:
+        raise P.ErrorProtocolo(f"{host} no respondió. ¿Está abierto Puente Remoto allá?")
+    except OSError as e:
+        raise P.ErrorProtocolo(f"No se pudo conectar a {host}:{puerto}\n({e.strerror or e})")
+
+
+def conectar(destino: str, password: str, cfg, conocidos: EquiposConocidos,
+             confiar_en_cambio=lambda id_eq, nombre, vieja, nueva: False, avisar=lambda t: None):
+    """Conecta, verifica la identidad del equipo y se autentica.
+    confiar_en_cambio se llama si la huella de un equipo conocido cambió."""
+    if cfg.politica.get("permitir_control_saliente") is False:
+        raise P.ErrorProtocolo("Tu organización no permite controlar otros equipos desde esta PC")
+    sock, id_dest = abrir_conexion(destino, cfg, avisar)
+    canal = P.Canal(sock)
+    sock.settimeout(75)                 # el otro usuario puede tardar en aceptar
+    vista = {}
+
+    def verificar(id_eq, nombre, pub):
+        estado = conocidos.estado(id_eq, pub)
+        vista.update(id=id_eq, nombre=nombre, pub=pub, estado=estado)
+        if estado == EquiposConocidos.CAMBIO:
+            auditar("huella_cambiada", id_remoto=id_eq, nombre=nombre,
+                    anterior=conocidos.huella_guardada(id_eq), nueva=huella(pub))
+            if not confiar_en_cambio(id_eq, nombre, conocidos.huella_guardada(id_eq), huella(pub)):
+                raise P.ErrorProtocolo("Conexión cancelada: la identidad del equipo cambió.")
+        avisar("Verificando contraseña…")
+
+    try:
+        info = P.saludo_visor(canal, cfg["nombre"], cfg["id"], id_dest, password, verificar)
+    except (OSError, P.ErrorProtocolo) as e:
+        canal.cerrar()
+        auditar("conexion_saliente", destino=destino, resultado="error", motivo=str(e)[:200])
+        if isinstance(e, socket.timeout):
+            raise P.ErrorProtocolo("El otro equipo no respondió a tiempo")
+        if isinstance(e, P.ConexionCerrada):
+            raise P.ErrorProtocolo("El otro equipo cerró la conexión")
+        if isinstance(e, P.ErrorProtocolo):
+            raise
+        raise P.ErrorProtocolo(f"Error de conexión: {e}")
+    conocidos.recordar(vista["id"], vista["pub"], vista["nombre"])   # sólo tras autenticar
+    info["huella"] = huella(vista["pub"])
+    info["estado_identidad"] = vista["estado"]
+    auditar("conexion_saliente", destino=destino, id_remoto=vista["id"], nombre=vista["nombre"],
+            resultado="ok", huella=info["huella"])
+    return SesionVisor(canal, info)
+
+
+class SesionVisor:
+    """Eventos (llegan desde hilos de red; la interfaz debe pasarlos a su hilo):
+    al_portapapeles(texto), al_archivo(ok, mensaje), al_progreso(nombre, enviado, total),
+    al_permisos(dict), al_fin(motivo)."""
+
+    def __init__(self, canal: P.Canal, info: dict):
+        self.canal = canal
+        self.info = info
+        self.nombre = str(info.get("nombre", "Equipo remoto"))
+        self.id_remoto = str(info.get("id", ""))
+        self.huella = info.get("huella", "")
+        mons = info.get("monitores")
+        self.monitores = mons if isinstance(mons, list) and mons else [{"w": 0, "h": 0}]
+        permisos = info.get("permisos") if isinstance(info.get("permisos"), dict) else {}
+        self.permisos = {k: bool(permisos.get(k)) for k in ("control", "portapapeles", "archivos")}
+        self.decod = Decodificador()
+        self.lock_imagen = threading.Lock()
+        self.nuevo = False
+        self.sin_confirmar = 0
+        self.activo = False
+        self.motivo_fin = ""
+        self._control = queue.Queue()
+        self._masivo = queue.Queue()
+        self._cupo_masivo = threading.Semaphore(16)
+        self.cuadros = 0
+        self.inicio = time.time()
+        self.al_portapapeles = self.al_archivo = self.al_progreso = None
+        self.al_permisos = self.al_fin = self.al_aviso = None
+        self.bloqueada = False          # Windows bloquea el control en el otro equipo
+        self.corte_de_red = False       # True si conviene reconectar
+
+    def iniciar(self):
+        self.activo = True
+        self.canal.sock.settimeout(30)
+        threading.Thread(target=self._bucle_envio, daemon=True, name="visor-envio").start()
+        threading.Thread(target=self._bucle_recepcion, daemon=True, name="visor-recepcion").start()
+
+    # ------------------------------------------------------------ envío
+    def enviar(self, tipo: bytes, datos: bytes = b""):
+        if self.activo:
+            self._control.put((tipo, datos))
+
+    def _bucle_envio(self):
+        ultimo = time.monotonic()
+        try:
+            while self.activo:
+                try:
+                    tipo, datos = self._control.get(timeout=0.02)
+                    masivo = False
+                except queue.Empty:
+                    try:
+                        tipo, datos = self._masivo.get_nowait()
+                        masivo = True
+                    except queue.Empty:
+                        if time.monotonic() - ultimo > 5:
+                            self.canal.enviar(P.T_LATIDO)
+                            ultimo = time.monotonic()
+                        continue
+                if tipo is None:
+                    break
+                self.canal.enviar(tipo, datos)
+                ultimo = time.monotonic()
+                if masivo:
+                    self._cupo_masivo.release()
+        except (OSError, P.ErrorProtocolo):
+            self.corte_de_red = self.activo
+            self._terminar("Se perdió la conexión")
+
+    def mover(self, nx, ny):
+        if self.permisos["control"]:
+            self.enviar(P.T_MOV, struct.pack("!HH", nx, ny))
+
+    def boton(self, boton, abajo, nx, ny):
+        if self.permisos["control"]:
+            self.enviar(P.T_BOTON, struct.pack("!BBHH", boton, 1 if abajo else 0, nx, ny))
+
+    def rueda(self, delta, nx, ny):
+        if self.permisos["control"]:
+            self.enviar(P.T_RUEDA, struct.pack("!hHH", max(-32768, min(32767, delta)), nx, ny))
+
+    def tecla(self, vk, abajo):
+        if self.permisos["control"]:
+            self.enviar(P.T_TECLA, struct.pack("!HB", vk, 1 if abajo else 0))
+
+    def fijar_params(self, **params):
+        self.enviar(P.T_PARAMS, json.dumps(params).encode("utf-8"))
+
+    def portapapeles(self, texto: str):
+        datos = texto.encode("utf-8")
+        if self.permisos["portapapeles"] and len(datos) <= 1_000_000:
+            self.enviar(P.T_PORTAPAPELES, datos)
+
+    def confirmar_mostrado(self):
+        with self.lock_imagen:
+            n, self.sin_confirmar = self.sin_confirmar, 0
+            self.nuevo = False
+        if n:
+            self.enviar(P.T_ACK, struct.pack("!H", min(n, 65535)))
+
+    def enviar_archivos(self, rutas):
+        threading.Thread(target=self._enviar_archivos, args=(list(rutas),), daemon=True,
+                         name="visor-archivos").start()
+
+    def _enviar_archivos(self, rutas):
+        for ruta in rutas:
+            if not self.activo:
+                return
+            nombre = os.path.basename(ruta)
+            try:
+                total = os.path.getsize(ruta)
+                sha = hashlib.sha256()
+                with open(ruta, "rb") as f:
+                    self._encolar_masivo(P.T_ARCH_INICIO, json.dumps(
+                        {"nombre": nombre, "tam": total}).encode("utf-8"))
+                    enviado, ultimo_aviso = 0, 0.0
+                    while self.activo and enviado < total:
+                        trozo = f.read(min(TROZO_ARCHIVO, total - enviado))
+                        if not trozo:
+                            break
+                        sha.update(trozo)
+                        self._encolar_masivo(P.T_ARCH_DATOS, trozo)
+                        enviado += len(trozo)
+                        if self.al_progreso and time.monotonic() - ultimo_aviso > 0.25:
+                            self.al_progreso(nombre, enviado, total)
+                            ultimo_aviso = time.monotonic()
+                    self._encolar_masivo(P.T_ARCH_FIN, json.dumps({"sha256": sha.hexdigest()}).encode())
+                    if self.al_progreso:
+                        self.al_progreso(nombre, enviado, total)
+                auditar("archivo_enviado", destino=self.id_remoto or self.nombre, archivo=nombre,
+                        bytes=total, sha256=sha.hexdigest())
+            except OSError as e:
+                if self.al_archivo:
+                    self.al_archivo(False, f"No se pudo leer {nombre}: {e.strerror or e}")
+
+    def _encolar_masivo(self, tipo, datos):
+        while self.activo:
+            if self._cupo_masivo.acquire(timeout=0.5):
+                self._masivo.put((tipo, datos))
+                return
+
+    # ------------------------------------------------------------ recepción
+    def _bucle_recepcion(self):
+        try:
+            while self.activo:
+                tipo, datos = self.canal.recibir()
+                if tipo == P.T_CUADRO:
+                    with self.lock_imagen:
+                        self.decod.aplicar(datos)
+                        self.sin_confirmar += 1
+                        self.nuevo = True
+                    self.cuadros += 1
+                elif tipo == P.T_PORTAPAPELES:
+                    if self.al_portapapeles and self.permisos["portapapeles"]:
+                        self.al_portapapeles(datos.decode("utf-8", "replace"))
+                elif tipo == P.T_ARCH_RESULT:
+                    r = P.cargar_json(datos)
+                    if self.al_archivo:
+                        self.al_archivo(bool(r.get("ok")), str(r.get("mensaje", ""))[:300])
+                elif tipo == P.T_PERMISOS:
+                    r = P.cargar_json(datos)
+                    self.permisos = {k: bool(r.get(k)) for k in self.permisos}
+                    if self.al_permisos:
+                        self.al_permisos(dict(self.permisos))
+                elif tipo == P.T_AVISO:
+                    r = P.cargar_json(datos)
+                    self.bloqueada = bool(r.get("bloqueado"))
+                    if self.al_aviso:
+                        self.al_aviso(dict(r))
+                elif tipo == P.T_SALIR:
+                    r = P.cargar_json(datos)
+                    self.corte_de_red = bool(r.get("reconectar"))
+                    motivo = str(r.get("motivo", ""))[:200]
+                    self._terminar(motivo or "El otro equipo cerró la sesión", avisar=False)
+                    return
+        except socket.timeout:
+            self.corte_de_red = self.activo
+            self._terminar("El otro equipo dejó de responder", avisar=False)
+        except (OSError, P.ErrorProtocolo, ValueError, struct.error) as e:
+            log.info("Recepción terminada: %s", e)
+            self.corte_de_red = self.activo
+            self._terminar("Se perdió la conexión" if self.activo else self.motivo_fin, avisar=False)
+        except Exception:
+            log.exception("Error inesperado en el visor")
+            self._terminar("Error interno (ver registro)", avisar=False)
+
+    # ------------------------------------------------------------ fin
+    def cerrar(self, motivo="Sesión cerrada por el visor"):
+        if not self.activo:
+            # sesión que nunca arrancó (por ejemplo, reconexión cancelada): igual hay que soltarla
+            if not self.canal.cerrado:
+                try:
+                    self.canal.enviar_json(P.T_SALIR, {"motivo": ""})
+                except Exception:
+                    pass
+                self.canal.cerrar()
+            return
+        self._terminar(motivo, avisar=True)
+
+    def _terminar(self, motivo, avisar=False):
+        if not self.activo:
+            return
+        self.activo = False
+        self.motivo_fin = motivo
+        if avisar:
+            try:
+                self.canal.enviar_json(P.T_SALIR, {"motivo": ""})
+            except Exception:
+                pass
+        self._control.put((None, None))
+        self.canal.cerrar()
+        auditar("sesion_saliente_fin", destino=self.id_remoto or self.nombre, motivo=motivo,
+                duracion_s=int(time.time() - self.inicio))
+        if self.al_fin:
+            self.al_fin(motivo)

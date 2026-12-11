@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Servidor intermediario (relay) de Puente Remoto 2.
+
+Une dos conexiones salientes (equipo controlado y visor) para que se
+puedan conectar entre redes distintas. El contenido ya viene cifrado de
+punta a punta: el servidor no ve pantalla, teclado ni contraseñas.
+
+Seguridad:
+  - La clave del servidor nunca viaja: desafío-respuesta HMAC-SHA256.
+  - Cada ID queda atado a la clave pública Ed25519 del equipo que lo
+    registró primero (nadie puede "robar" un ID).
+  - TLS opcional (--cert/--clave-tls) para ocultar IDs y metadatos.
+  - Límites por IP, conexiones totales, tokens de un solo uso con
+    vencimiento, túneles con tiempo máximo de inactividad.
+
+Requisitos: Python 3.8+ (para --cert hace falta sólo el módulo ssl
+estándar). Sin librerías externas: la firma Ed25519 se verifica con
+'cryptography' si está instalada; si no, se acepta sólo con --sin-firmas.
+
+Uso:  python3 relay.py --puerto 7075 --clave CLAVE [--cert c.pem --clave-tls k.pem]
+
+Herramienta creada por Federico Bangher.
+"""
+import argparse
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import ssl
+import time
+
+APP = "PuenteRemoto"
+VERSION = 2
+log = logging.getLogger("relay")
+
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    def firma_valida(pub: bytes, firma: bytes, datos: bytes) -> bool:
+        try:
+            Ed25519PublicKey.from_public_bytes(pub).verify(firma, datos)
+            return True
+        except (InvalidSignature, ValueError):
+            return False
+    HAY_FIRMAS = True
+except ImportError:      # pragma: no cover
+    HAY_FIRMAS = False
+
+    def firma_valida(pub, firma, datos):
+        return False
+
+
+def _b64(texto) -> bytes:
+    if not isinstance(texto, str):
+        raise ValueError("no es texto")
+    return base64.b64decode(texto.encode("ascii"), validate=True)
+
+
+class Relay:
+    def __init__(self, clave: str, archivo_ids: str, verificar_firmas=True,
+                 max_conexiones=1000, max_por_ip=40, intentos_por_minuto=60,
+                 inactividad_tunel=180):
+        self.clave = clave.encode("utf-8") if clave else b""
+        self.archivo_ids = archivo_ids
+        self.verificar_firmas = verificar_firmas
+        self.max_conexiones = max_conexiones
+        self.max_por_ip = max_por_ip
+        self.intentos_por_minuto = intentos_por_minuto
+        self.inactividad_tunel = inactividad_tunel
+        self.conexiones = 0
+        self.por_ip = {}
+        self.intentos = {}
+        self.anfitriones = {}     # id -> writer de control
+        self.pendientes = {}      # token -> (futuro, vence, id)
+        self.ids = self._cargar_ids()
+        self.tuneles = 0
+
+    # -------------------------------------------------------- persistencia
+    def _cargar_ids(self):
+        try:
+            with open(self.archivo_ids, "r", encoding="utf-8") as f:
+                datos = json.load(f)
+            return {k: v for k, v in datos.items() if isinstance(v, str)} if isinstance(datos, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _guardar_ids(self):
+        tmp = self.archivo_ids + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.ids, f)
+            os.replace(tmp, self.archivo_ids)
+        except OSError as e:
+            log.warning("No se pudo guardar %s: %s", self.archivo_ids, e)
+
+    # -------------------------------------------------------- utilidades
+    def _auth_ok(self, reto: bytes, recibido) -> bool:
+        if not self.clave:
+            return True
+        if not isinstance(recibido, str):
+            return False
+        esperado = base64.b64encode(hmac.new(self.clave, b"PR2-relay" + reto,
+                                             hashlib.sha256).digest()).decode()
+        return hmac.compare_digest(esperado, recibido)
+
+    def _demasiados_intentos(self, ip: str) -> bool:
+        ahora = time.monotonic()
+        lista = [t for t in self.intentos.get(ip, []) if ahora - t < 60]
+        lista.append(ahora)
+        self.intentos[ip] = lista
+        if len(self.intentos) > 10000:
+            self.intentos = {k: v for k, v in self.intentos.items() if v and ahora - v[-1] < 60}
+        return len(lista) > self.intentos_por_minuto
+
+    @staticmethod
+    async def _leer(reader, espera=15):
+        linea = await asyncio.wait_for(reader.readuntil(b"\n"), espera)
+        obj = json.loads(linea.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("no es objeto")
+        return obj
+
+    @staticmethod
+    async def _enviar(writer, obj):
+        writer.write(json.dumps(obj).encode("utf-8") + b"\n")
+        await asyncio.wait_for(writer.drain(), 15)
+
+    @staticmethod
+    def _cerrar(writer):
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+    def _limpiar_pendientes(self):
+        ahora = time.monotonic()
+        for token in [t for t, (_, vence, _) in self.pendientes.items() if vence < ahora]:
+            futuro = self.pendientes.pop(token)[0]
+            if not futuro.done():
+                futuro.cancel()
+
+    # -------------------------------------------------------- conexiones
+    async def atender(self, reader, writer):
+        pico = writer.get_extra_info("peername") or ("?",)
+        ip = pico[0]
+        if self.conexiones >= self.max_conexiones or self.por_ip.get(ip, 0) >= self.max_por_ip:
+            self._cerrar(writer)
+            return
+        self.conexiones += 1
+        self.por_ip[ip] = self.por_ip.get(ip, 0) + 1
+        cedida = None
+        try:
+            reto = secrets.token_bytes(32)
+            await self._enviar(writer, {"app": APP, "v": VERSION,
+                                        "reto": base64.b64encode(reto).decode()})
+            try:
+                msg = await self._leer(reader)
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                    ValueError, UnicodeDecodeError):
+                return
+            if self._demasiados_intentos(ip):
+                await self._enviar(writer, {"ok": False, "motivo": "Demasiados intentos; esperá un minuto"})
+                return
+            if not self._auth_ok(reto, msg.get("auth")):
+                log.warning("Clave del servidor incorrecta desde %s", ip)
+                await asyncio.sleep(1)
+                await self._enviar(writer, {"ok": False, "motivo": "Clave del servidor incorrecta"})
+                return
+            op = msg.get("op")
+            if op == "registrar":
+                await self._registrar(msg, reto, reader, writer, ip)
+            elif op == "conectar":
+                await self._conectar(msg, reader, writer, ip)
+            elif op == "unir":
+                cedida = self._unir(msg, reader, writer)
+                if cedida:
+                    await cedida          # espera a que termine el túnel
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            pass
+        except Exception:
+            log.exception("Error atendiendo a %s", ip)
+        finally:
+            self.conexiones -= 1
+            self.por_ip[ip] -= 1
+            if self.por_ip[ip] <= 0:
+                del self.por_ip[ip]
+            self._cerrar(writer)
+
+    async def _registrar(self, msg, reto, reader, writer, ip):
+        id_eq = str(msg.get("id", ""))
+        try:
+            pub = _b64(msg.get("ident"))
+            firma = _b64(msg.get("firma"))
+        except ValueError:
+            await self._enviar(writer, {"ok": False, "motivo": "Datos inválidos"})
+            return
+        if not (id_eq.isdigit() and len(id_eq) == 9 and len(pub) == 32):
+            await self._enviar(writer, {"ok": False, "motivo": "Datos inválidos"})
+            return
+        if self.verificar_firmas and not firma_valida(pub, firma, b"PR2-relay-registro" + reto + id_eq.encode()):
+            await self._enviar(writer, {"ok": False, "motivo": "Firma inválida"})
+            return
+        pub_b64 = base64.b64encode(pub).decode()
+        guardada = self.ids.get(id_eq)
+        if guardada and not hmac.compare_digest(guardada, pub_b64):
+            log.warning("Intento de registrar el ID %s con otra identidad desde %s", id_eq, ip)
+            await self._enviar(writer, {"ok": False, "motivo": "Ese ID ya pertenece a otro equipo en este servidor"})
+            return
+        if not guardada:
+            self.ids[id_eq] = pub_b64
+            self._guardar_ids()
+        anterior = self.anfitriones.get(id_eq)
+        if anterior:
+            self._cerrar(anterior)
+        self.anfitriones[id_eq] = writer
+        await self._enviar(writer, {"ok": True})
+        log.info("Equipo %s en línea (%s)", id_eq, ip)
+        try:
+            while True:
+                m = await self._leer(reader, espera=90)
+                if m.get("op") == "ping":
+                    await self._enviar(writer, {"op": "pong"})
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                ConnectionError, OSError, ValueError, UnicodeDecodeError):
+            pass
+        finally:
+            if self.anfitriones.get(id_eq) is writer:
+                del self.anfitriones[id_eq]
+            log.info("Equipo %s fuera de línea", id_eq)
+
+    async def _conectar(self, msg, reader, writer, ip):
+        id_eq = str(msg.get("id", "")).replace(" ", "")
+        destino = self.anfitriones.get(id_eq)
+        if not destino:
+            await self._enviar(writer, {"ok": False, "motivo": "Ese equipo no está conectado al servidor"})
+            return
+        self._limpiar_pendientes()
+        if len(self.pendientes) > 500:
+            await self._enviar(writer, {"ok": False, "motivo": "Servidor ocupado"})
+            return
+        token = secrets.token_hex(24)
+        futuro = asyncio.get_running_loop().create_future()
+        self.pendientes[token] = (futuro, time.monotonic() + 15, id_eq)
+        try:
+            await self._enviar(destino, {"op": "entrante", "token": token, "origen": ip})
+            r2, w2, fin_tunel = await asyncio.wait_for(futuro, 15)
+        except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError, OSError):
+            await self._enviar(writer, {"ok": False, "motivo": "El equipo no respondió"})
+            return
+        finally:
+            self.pendientes.pop(token, None)
+        self.tuneles += 1
+        inicio = time.monotonic()
+        log.info("Túnel %s -> %s abierto", ip, id_eq)
+        try:
+            await self._enviar(w2, {"ok": True})
+            await self._enviar(writer, {"ok": True})
+            ultima = [time.monotonic()]
+            await asyncio.gather(self._tubo(reader, w2, ultima), self._tubo(r2, writer, ultima),
+                                 self._vigilar(ultima, writer, w2))
+        finally:
+            self._cerrar(w2)
+            if not fin_tunel.done():
+                fin_tunel.set_result(None)
+            log.info("Túnel %s -> %s cerrado (%.0f s)", ip, id_eq, time.monotonic() - inicio)
+
+    def _unir(self, msg, reader, writer):
+        entrada = self.pendientes.pop(str(msg.get("token", "")), None)
+        if entrada is None or entrada[0].done() or entrada[1] < time.monotonic():
+            return None
+        fin_tunel = asyncio.get_running_loop().create_future()
+        entrada[0].set_result((reader, writer, fin_tunel))
+        return fin_tunel
+
+    async def _vigilar(self, ultima, w1, w2):
+        while not (w1.is_closing() and w2.is_closing()):
+            await asyncio.sleep(10)
+            if time.monotonic() - ultima[0] > self.inactividad_tunel:
+                log.info("Túnel cerrado por inactividad")
+                self._cerrar(w1)
+                self._cerrar(w2)
+                return
+            if w1.is_closing() or w2.is_closing():
+                return
+
+    async def _tubo(self, reader, writer, ultima):
+        try:
+            while True:
+                datos = await reader.read(65536)
+                if not datos:
+                    break
+                ultima[0] = time.monotonic()
+                writer.write(datos)
+                await asyncio.wait_for(writer.drain(), 60)
+        except (ConnectionError, OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+            pass
+        finally:
+            self._cerrar(writer)
+
+
+async def principal(args):
+    relay = Relay(args.clave, args.archivo_ids, verificar_firmas=not args.sin_firmas)
+    contexto = None
+    if args.cert:
+        contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        contexto.minimum_version = ssl.TLSVersion.TLSv1_2
+        contexto.load_cert_chain(args.cert, args.clave_tls)
+    servidor = await asyncio.start_server(relay.atender, args.host, args.puerto,
+                                          limit=8192, ssl=contexto)
+    log.info("Servidor intermediario de Puente Remoto %s en %s:%s | TLS: %s | clave: %s | firmas: %s",
+             VERSION, args.host, args.puerto, "sí" if contexto else "no",
+             "sí" if args.clave else "NO", "sí" if relay.verificar_firmas else "NO")
+    if not args.clave:
+        log.warning("Sin clave: cualquiera puede usar este servidor. Usá --clave.")
+    async with servidor:
+        await servidor.serve_forever()
+
+
+def main():
+    p = argparse.ArgumentParser(description="Servidor intermediario de Puente Remoto 2")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--puerto", type=int, default=7075)
+    p.add_argument("--clave", default=os.environ.get("PUENTE_CLAVE", ""))
+    p.add_argument("--cert", default=os.environ.get("PUENTE_CERT", ""), help="Certificado TLS (PEM)")
+    p.add_argument("--clave-tls", default=os.environ.get("PUENTE_CLAVE_TLS", ""), help="Clave privada TLS (PEM)")
+    p.add_argument("--sin-firmas", action="store_true",
+                   help="No verificar firmas Ed25519 (sólo si no se puede instalar 'cryptography')")
+    p.add_argument("--archivo-ids", default=os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "ids_registrados.json"))
+    args = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not HAY_FIRMAS and not args.sin_firmas:
+        p.error("Falta la librería 'cryptography' (sudo apt install python3-cryptography) "
+                "o usá --sin-firmas")
+    if args.cert and not args.clave_tls:
+        p.error("--cert necesita --clave-tls")
+    try:
+        asyncio.run(principal(args))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

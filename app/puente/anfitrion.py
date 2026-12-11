@@ -1,0 +1,482 @@
+"""Sesión del lado del equipo controlado."""
+import hashlib
+import logging
+import os
+import re
+import socket
+import struct
+import threading
+import time
+
+from . import protocolo as P
+from .pantalla import Adaptador, Captura, Codificador, empaquetar_cuadro, escalar
+from .plataforma import carpeta_recibidos, crear_entrada, espacio_libre
+from .registro import auditar
+
+log = logging.getLogger("puente.anfitrion")
+EN_VUELO = 2
+LATIDO_CADA = 2.0
+MONITOR_POR_DEFECTO = [{"left": 0, "top": 0, "width": 1920, "height": 1080},
+                       {"left": 0, "top": 0, "width": 1920, "height": 1080}]
+
+
+def nombre_seguro(nombre: str) -> str:
+    nombre = nombre.replace("\\", "/").split("/")[-1]
+    nombre = re.sub(r'[<>:"|?*\x00-\x1f]', "_", nombre).strip(" .")
+    base = nombre.split(".")[0].upper()
+    if not nombre or base in {"CON", "PRN", "AUX", "NUL"} or re.fullmatch(r"(COM|LPT)\d", base):
+        nombre = "archivo_" + nombre
+    return nombre[:180]
+
+
+def ruta_libre(carpeta: str, nombre: str) -> str:
+    base, ext = os.path.splitext(nombre)
+    ruta, n = os.path.join(carpeta, nombre), 1
+    while os.path.exists(ruta):
+        ruta = os.path.join(carpeta, f"{base} ({n}){ext}")
+        n += 1
+    return ruta
+
+
+class SesionAnfitrion:
+    """El objeto 'srv' (Servicio) provee: identidad, cfg, claves_validas(),
+    sesion_ocupada(s), liberar(s), fallo_password(origen), decidir(s) ->
+    (bool, motivo, permisos), sesion_iniciada(s), sesion_terminada(s, motivo),
+    poner_portapapeles(texto), archivo_recibido(ruta), permisos_cambiados(s)."""
+
+    def __init__(self, canal: P.Canal, origen: str, srv, entrada=None, fabrica_captura=Captura):
+        self.canal = canal
+        self.origen = origen
+        self.srv = srv
+        self.cfg = srv.cfg
+        self.entrada = entrada or crear_entrada()
+        self.fabrica_captura = fabrica_captura
+        self.nombre_visor = "?"
+        self.id_visor = ""
+        self.modo = ""
+        self.permisos = {"control": False, "portapapeles": False, "archivos": False}
+        self.activo = False
+        self.motivo_fin = ""
+        self.inicio = None
+        self.params = {"monitor": 1, "max_w": 1280, "max_h": 720, "calidad": 0, "fps": 24}
+        self._version_params = 0
+        self._lock = threading.Lock()
+        self._vuelo = threading.Semaphore(EN_VUELO)
+        self._adaptador = Adaptador()
+        self.monitores = MONITOR_POR_DEFECTO
+        self._teclas_abajo, self._botones_abajo = set(), set()
+        self._archivo = None
+        self._ultima_entrada = time.monotonic()
+        self.cuadros = 0
+        self._terminado = False
+        self.corte_de_red = False       # True si terminó por un problema de conexión
+        self.bloqueada = False          # Windows bloquea el control (ventana de administrador)
+        self._ultima_revision = 0.0
+
+    # ================================================================ ciclo
+    def ejecutar(self):
+        reservado = False
+        try:
+            self.canal.sock.settimeout(60)
+            saludo = P.saludo_anfitrion(self.canal, self.srv.identidad, self.cfg["id"],
+                                        self.cfg["nombre"], self.cfg.sal, self.srv.claves_validas())
+            self.nombre_visor, self.id_visor, self.modo = saludo.nombre_visor, saludo.id_visor, saludo.modo
+            if self.srv.sesion_ocupada(self):
+                saludo.rechazar("El equipo ya tiene una sesión activa")
+                auditar("conexion_rechazada", origen=self.origen, visor=self.nombre_visor,
+                        id_visor=self.id_visor, motivo="ocupado")
+                self._cerrar_sin_sesion(False)
+                return
+            reservado = True
+            aceptar, motivo, permisos = self.srv.decidir(self)
+            if not aceptar:
+                saludo.rechazar(motivo)
+                auditar("conexion_rechazada", origen=self.origen, visor=self.nombre_visor,
+                        id_visor=self.id_visor, motivo=motivo, modo=self.modo)
+                self._cerrar_sin_sesion(True)
+                return
+            self.permisos = dict(permisos)
+            self.monitores = self._leer_monitores()
+            saludo.aceptar({"monitores": [{"w": m["width"], "h": m["height"]} for m in self.monitores],
+                            "permisos": self.permisos})
+        except P.ErrorAutenticacion:
+            self.srv.fallo_password(self.origen)
+            auditar("contrasena_incorrecta", origen=self.origen, visor=self.nombre_visor)
+            time.sleep(2)
+            self._cerrar_sin_sesion(reservado)
+            return
+        except (P.ErrorProtocolo, OSError) as e:
+            log.info("Saludo fallido desde %s: %s", self.origen, e)
+            self._cerrar_sin_sesion(reservado)
+            return
+        except Exception:
+            log.exception("Error inesperado en el saludo con %s", self.origen)
+            self._cerrar_sin_sesion(reservado)
+            return
+        self._sesion()
+
+    def _cerrar_sin_sesion(self, reservado):
+        if reservado:
+            self.srv.liberar(self)
+        self.canal.cerrar()
+
+    def _leer_monitores(self):
+        try:
+            cap = self.fabrica_captura()
+            try:
+                mons = cap.monitores()
+            finally:
+                cap.cerrar()
+            return mons if len(mons) >= 2 else MONITOR_POR_DEFECTO
+        except Exception:
+            log.warning("No se pudieron leer los monitores (¿pantalla bloqueada?)", exc_info=True)
+            return MONITOR_POR_DEFECTO
+
+    def _sesion(self):
+        self.activo = True
+        self.inicio = time.time()
+        self.canal.sock.settimeout(30)
+        auditar("sesion_inicio", origen=self.origen, visor=self.nombre_visor,
+                id_visor=self.id_visor, modo=self.modo, permisos=self.permisos)
+        self.srv.sesion_iniciada(self)
+        threading.Thread(target=self._bucle_video, daemon=True, name="video").start()
+        try:
+            self._bucle_recepcion()
+        except P.ConexionCerrada as e:
+            if not self.motivo_fin:
+                self.corte_de_red = True
+            self.motivo_fin = self.motivo_fin or str(e) or "El visor se desconectó"
+        except socket.timeout:
+            self.corte_de_red = True
+            self.motivo_fin = "Se perdió la conexión (sin respuesta)"
+        except (P.ErrorProtocolo, OSError, struct.error, ValueError) as e:
+            if not self.motivo_fin:
+                self.corte_de_red = True
+            self.motivo_fin = self.motivo_fin or f"Error de conexión: {e}"
+        except Exception:
+            log.exception("Error inesperado en la sesión")
+            self.motivo_fin = "Error interno (ver registro)"
+        finally:
+            self.terminar(self.motivo_fin or "Sesión finalizada")
+
+    def terminar(self, motivo="Sesión finalizada", avisar=True, reconectar=False):
+        """reconectar=True le indica al visor que vuelva a conectarse solo
+        (por ejemplo, cuando este equipo se reinicia como administrador)."""
+        with self._lock:
+            if self._terminado:
+                return
+            self._terminado = True
+            if reconectar:
+                self.corte_de_red = True
+            era_activa = self.activo
+            self.activo = False
+            self.motivo_fin = motivo
+        self._soltar_todo()
+        if avisar and era_activa:
+            try:
+                self.canal.enviar_json(P.T_SALIR, {"motivo": motivo, "reconectar": reconectar})
+            except Exception:
+                pass
+        self.canal.cerrar()
+        self._cerrar_archivo(borrar=True)
+        for _ in range(EN_VUELO):
+            self._vuelo.release()
+        if era_activa:
+            dur = int(time.time() - (self.inicio or time.time()))
+            auditar("sesion_fin", origen=self.origen, visor=self.nombre_visor, id_visor=self.id_visor,
+                    motivo=motivo, duracion_s=dur, bytes_enviados=self.canal.bytes_tx,
+                    bytes_recibidos=self.canal.bytes_rx)
+            self.srv.sesion_terminada(self, motivo)
+
+    # ================================================================ permisos
+    def cambiar_permisos(self, **cambios):
+        for k, v in cambios.items():
+            if k in self.permisos:
+                self.permisos[k] = bool(v)
+        if not self.permisos["control"]:
+            self._soltar_todo()
+        auditar("permisos_cambiados", visor=self.nombre_visor, permisos=self.permisos)
+        try:
+            self.canal.enviar_json(P.T_PERMISOS, self.permisos)
+        except Exception:
+            pass
+
+    # ================================================================ video
+    def _bucle_video(self):
+        cap, cod, version = None, Codificador(), -1
+        ultimo_envio, ultimo_cursor = 0.0, None
+        while self.activo:
+            if not self._vuelo.acquire(timeout=1.0):
+                continue
+            if not self.activo:
+                break
+            self._revisar_inactividad()
+            self._revisar_bloqueo()
+            inicio = time.monotonic()
+            with self._lock:
+                prm = dict(self.params)
+                if version != self._version_params:
+                    version = self._version_params
+                    cod.reiniciar()
+            auto = prm["calidad"] == 0
+            calidad = self._adaptador.calidad if auto else prm["calidad"]
+            fps = self._adaptador.fps if auto else prm["fps"]
+            try:
+                if cap is None:
+                    cap = self.fabrica_captura()
+                    mons = cap.monitores()
+                    if len(mons) >= 2:
+                        self.monitores = mons
+                img = cap.capturar(prm["monitor"])
+            except Exception:
+                log.debug("Captura fallida (pantalla bloqueada/UAC); reintento", exc_info=True)
+                if cap:
+                    cap.cerrar()
+                cap = None
+                self._vuelo.release()
+                time.sleep(0.5)
+                continue
+            img = escalar(img, prm["max_w"], prm["max_h"])
+            rects, completo = cod.codificar(img, calidad)
+            cursor = self._cursor_normalizado(prm["monitor"])
+            ahora = time.monotonic()
+            if not rects and cursor == ultimo_cursor and ahora - ultimo_envio < LATIDO_CADA:
+                self._vuelo.release()
+                time.sleep(1.0 / max(1, fps))
+                continue
+            try:
+                self.canal.enviar(P.T_CUADRO, empaquetar_cuadro(img.width, img.height, rects,
+                                                                 completo, cursor))
+                self._adaptador.enviado()
+            except (OSError, P.ErrorProtocolo):
+                if self.activo:
+                    self.corte_de_red = True
+                self.terminar("Se perdió la conexión", avisar=False)
+                break
+            self.cuadros += 1
+            ultimo_envio, ultimo_cursor = ahora, cursor
+            resto = 1.0 / max(1, fps) - (time.monotonic() - inicio)
+            if resto > 0:
+                time.sleep(resto)
+        if cap:
+            cap.cerrar()
+
+    def _revisar_inactividad(self):
+        minutos = self.cfg["inactividad_min"]
+        if minutos and self.activo and time.monotonic() - self._ultima_entrada > minutos * 60:
+            self._ultima_entrada = time.monotonic()
+            threading.Thread(target=self.terminar, args=(f"Cerrada por {minutos} min sin actividad",),
+                             daemon=True).start()
+
+    def _revisar_bloqueo(self, cada=0.5):
+        """Avisa (una vez por cambio) si Windows está descartando el control porque
+        la ventana activa es de un programa abierto como administrador."""
+        ahora = time.monotonic()
+        if ahora - self._ultima_revision < cada:
+            return
+        self._ultima_revision = ahora
+        try:
+            bloqueada = bool(self.entrada.ventana_elevada())
+        except Exception:
+            bloqueada = False
+        if bloqueada == self.bloqueada:
+            return
+        self.bloqueada = bloqueada
+        if bloqueada:
+            auditar("control_bloqueado_por_windows", visor=self.nombre_visor)
+        try:
+            self.canal.enviar_json(P.T_AVISO, {"bloqueado": bloqueada})
+        except Exception:
+            pass
+        self.srv.bloqueo_cambiado(self, bloqueada)
+
+    def _geom(self, indice):
+        mons = self.monitores
+        if not 0 <= indice < len(mons):
+            indice = 1 if len(mons) > 1 else 0
+        return mons[indice]
+
+    def _cursor_normalizado(self, indice):
+        pos = self.entrada.cursor()
+        g = self._geom(indice)
+        if not pos:
+            return None
+        x, y = pos
+        if not (g["left"] <= x < g["left"] + g["width"] and g["top"] <= y < g["top"] + g["height"]):
+            return None
+        return (int((x - g["left"]) * 65534 / max(1, g["width"] - 1)),
+                int((y - g["top"]) * 65534 / max(1, g["height"] - 1)))
+
+    def _a_pantalla(self, nx, ny):
+        with self._lock:
+            indice = self.params["monitor"]
+        g = self._geom(indice)
+        return (g["left"] + round(nx * (g["width"] - 1) / 65535),
+                g["top"] + round(ny * (g["height"] - 1) / 65535))
+
+    # ================================================================ recepción
+    def _bucle_recepcion(self):
+        while self.activo:
+            tipo, datos = self.canal.recibir()
+            if tipo in (P.T_MOV, P.T_BOTON, P.T_RUEDA, P.T_TECLA):
+                self._ultima_entrada = time.monotonic()
+                if self.permisos["control"]:
+                    self._revisar_bloqueo()
+                    self._entrada(tipo, datos)
+            elif tipo == P.T_ACK:
+                n = struct.unpack("!H", datos)[0] if len(datos) == 2 else 1
+                self._adaptador.confirmados(n)
+                for _ in range(min(n, EN_VUELO)):
+                    self._vuelo.release()
+            elif tipo == P.T_PARAMS:
+                self._fijar_params(P.cargar_json(datos))
+            elif tipo == P.T_PORTAPAPELES:
+                if self.permisos["portapapeles"] and len(datos) <= 1_000_000:
+                    self.srv.poner_portapapeles(datos.decode("utf-8", "replace"))
+            elif tipo == P.T_ARCH_INICIO:
+                self._archivo_inicio(P.cargar_json(datos))
+            elif tipo == P.T_ARCH_DATOS:
+                self._archivo_datos(datos)
+            elif tipo == P.T_ARCH_FIN:
+                self._archivo_fin(P.cargar_json(datos))
+            elif tipo == P.T_SALIR:
+                motivo = str(P.cargar_json(datos).get("motivo", ""))[:200]
+                self.motivo_fin = motivo or f"{self.nombre_visor} cerró la sesión"
+                raise P.ConexionCerrada(self.motivo_fin)
+            elif tipo == P.T_LATIDO:
+                pass
+            else:
+                log.debug("Mensaje desconocido %r ignorado", tipo)
+
+    def _entrada(self, tipo, datos):
+        if tipo == P.T_MOV:
+            self.entrada.mover(*self._a_pantalla(*struct.unpack("!HH", datos)))
+        elif tipo == P.T_BOTON:
+            boton, abajo, nx, ny = struct.unpack("!BBHH", datos)
+            if boton not in (1, 2, 3):
+                return
+            self.entrada.boton(boton, bool(abajo), *self._a_pantalla(nx, ny))
+            (self._botones_abajo.add if abajo else self._botones_abajo.discard)(boton)
+        elif tipo == P.T_RUEDA:
+            delta, nx, ny = struct.unpack("!hHH", datos)
+            self.entrada.rueda(delta, *self._a_pantalla(nx, ny))
+        elif tipo == P.T_TECLA:
+            vk, abajo = struct.unpack("!HB", datos)
+            if 0 < vk < 256:
+                self.entrada.tecla(vk, bool(abajo))
+                (self._teclas_abajo.add if abajo else self._teclas_abajo.discard)(vk)
+
+    def _fijar_params(self, nuevos: dict):
+        try:
+            with self._lock:
+                p = dict(self.params)
+                if "monitor" in nuevos:
+                    p["monitor"] = max(0, min(16, int(nuevos["monitor"])))
+                if "max_w" in nuevos:
+                    p["max_w"] = max(64, min(8192, int(nuevos["max_w"])))
+                if "max_h" in nuevos:
+                    p["max_h"] = max(64, min(8192, int(nuevos["max_h"])))
+                if "calidad" in nuevos:
+                    c = int(nuevos["calidad"])
+                    p["calidad"] = 0 if c == 0 else max(20, min(95, c))
+                if "fps" in nuevos:
+                    p["fps"] = max(1, min(60, int(nuevos["fps"])))
+                if p != self.params:
+                    self.params = p
+                    self._version_params += 1
+        except (TypeError, ValueError):
+            log.debug("Parámetros inválidos ignorados: %r", nuevos)
+
+    def _soltar_todo(self):
+        for vk in list(self._teclas_abajo):
+            try:
+                self.entrada.tecla(vk, False)
+            except Exception:
+                log.debug("No se pudo soltar la tecla %s", vk, exc_info=True)
+        self._teclas_abajo.clear()
+        for b in list(self._botones_abajo):
+            try:
+                self.entrada.boton(b, False, *(self.entrada.cursor() or (0, 0)))
+            except Exception:
+                log.debug("No se pudo soltar el botón %s", b, exc_info=True)
+        self._botones_abajo.clear()
+
+    # ================================================================ archivos
+    def _responder_archivo(self, ok, mensaje):
+        try:
+            self.canal.enviar_json(P.T_ARCH_RESULT, {"ok": ok, "mensaje": mensaje})
+        except Exception:
+            pass
+
+    def _archivo_inicio(self, info):
+        self._cerrar_archivo(borrar=True)
+        if not self.permisos["archivos"]:
+            self._responder_archivo(False, "El equipo remoto no permite recibir archivos")
+            return
+        try:
+            tam = int(info.get("tam", -1))
+        except (TypeError, ValueError):
+            tam = -1
+        limite = int(self.cfg["max_archivo_mb"]) * 1024 * 1024
+        nombre = nombre_seguro(str(info.get("nombre", "archivo")))
+        if not 0 <= tam <= limite:
+            self._responder_archivo(False, f"{nombre}: supera el máximo permitido "
+                                           f"({self.cfg['max_archivo_mb']} MB)")
+            return
+        try:
+            carpeta = carpeta_recibidos()
+            if espacio_libre(carpeta) < tam + 200 * 1024 * 1024:
+                self._responder_archivo(False, f"{nombre}: no hay espacio suficiente en el equipo remoto")
+                return
+            ruta = ruta_libre(carpeta, nombre)
+            self._archivo = {"f": open(ruta, "xb"), "ruta": ruta, "tam": tam, "rec": 0,
+                             "sha": hashlib.sha256(), "nombre": nombre}
+        except OSError as e:
+            self._responder_archivo(False, f"No se pudo guardar {nombre}: {e.strerror or e}")
+
+    def _archivo_datos(self, datos):
+        a = self._archivo
+        if not a:
+            return
+        if a["rec"] + len(datos) > a["tam"]:
+            self._cerrar_archivo(borrar=True)
+            self._responder_archivo(False, f"{a['nombre']}: llegaron más datos de los anunciados")
+            return
+        try:
+            a["f"].write(datos)
+            a["sha"].update(datos)
+            a["rec"] += len(datos)
+        except OSError as e:
+            self._cerrar_archivo(borrar=True)
+            self._responder_archivo(False, f"Error al escribir {a['nombre']}: {e.strerror or e}")
+
+    def _archivo_fin(self, info):
+        a = self._archivo
+        if not a:
+            return
+        self._cerrar_archivo(borrar=False)
+        digest = a["sha"].hexdigest()
+        if a["rec"] != a["tam"] or info.get("sha256") != digest:
+            try:
+                os.remove(a["ruta"])
+            except OSError:
+                pass
+            self._responder_archivo(False, f"{a['nombre']}: llegó incompleto o dañado")
+            return
+        auditar("archivo_recibido", visor=self.nombre_visor, archivo=os.path.basename(a["ruta"]),
+                bytes=a["tam"], sha256=digest)
+        self._responder_archivo(True, os.path.basename(a["ruta"]))
+        self.srv.archivo_recibido(a["ruta"])
+
+    def _cerrar_archivo(self, borrar):
+        a, self._archivo = self._archivo, None
+        if a:
+            try:
+                a["f"].close()
+            except OSError:
+                pass
+            if borrar:
+                try:
+                    os.remove(a["ruta"])
+                except OSError:
+                    pass

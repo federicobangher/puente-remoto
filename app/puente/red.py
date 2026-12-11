@@ -1,0 +1,383 @@
+"""Conexiones: escucha directa en la red local, servidor intermediario
+(relay) con desafío-respuesta, firma y TLS opcional, y búsqueda de equipos."""
+import hashlib
+import hmac
+import json
+import logging
+import socket
+import ssl
+import threading
+import time
+
+from . import APP
+from .plataforma import puerto_exclusivo
+from .protocolo import (ConexionCerrada, ErrorProtocolo, b64, configurar_socket, de_b64,
+                        enviar_linea_json, leer_linea_json)
+
+log = logging.getLogger("puente.red")
+PUERTO_DESCUBRIMIENTO = 7071
+PREGUNTA = b"PUENTE-REMOTO-2?"
+
+
+# ================================================================= directo
+class EscuchaDirecta(threading.Thread):
+    def __init__(self, puerto: int, al_conectar, max_simultaneas: int = 8):
+        super().__init__(daemon=True, name="escucha-lan")
+        self.puerto = puerto
+        self.al_conectar = al_conectar
+        self.activo = True
+        self._cupo = threading.BoundedSemaphore(max_simultaneas)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        puerto_exclusivo(self.sock)
+        try:
+            self.sock.bind(("0.0.0.0", puerto))
+        except OSError:
+            # Con uso exclusivo, Windows no deja volver a abrir el puerto mientras
+            # quedan conexiones anteriores cerrándose: se intenta en modo normal.
+            self.sock.close()
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.bind(("0.0.0.0", puerto))
+            log.info("Puerto %s abierto en modo compartido (había conexiones cerrándose)", puerto)
+        self.sock.listen(16)
+
+    def run(self):
+        while self.activo:
+            try:
+                cli, origen = self.sock.accept()
+            except OSError:
+                break
+            if not self._cupo.acquire(blocking=False):
+                log.warning("Demasiadas conexiones simultáneas: se rechaza %s", origen[0])
+                cli.close()
+                continue
+            threading.Thread(target=self._atender, args=(cli, origen[0]), daemon=True,
+                             name=f"entrante-{origen[0]}").start()
+
+    def _atender(self, cli, origen):
+        try:
+            self.al_conectar(cli, origen)
+        except Exception:
+            log.exception("Error atendiendo conexión de %s", origen)
+            try:
+                cli.close()
+            except OSError:
+                pass
+        finally:
+            self._cupo.release()
+
+    def detener(self):
+        self.activo = False
+        for accion in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.sock.close):
+            try:
+                accion()
+            except OSError:
+                pass
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(2)
+
+
+def conectar_directo(host: str, puerto: int, espera: float = 8.0) -> socket.socket:
+    sock = socket.create_connection((host, puerto), timeout=espera)
+    configurar_socket(sock)
+    return sock
+
+
+# ================================================================= relay
+def normalizar_huella_tls(texto: str) -> str:
+    return "".join(c for c in texto.lower() if c in "0123456789abcdef")
+
+
+def _abrir_relay(host, puerto, tls, huella_tls, espera=10):
+    crudo = socket.create_connection((host, int(puerto)), timeout=espera)
+    configurar_socket(crudo)
+    if not tls:
+        return crudo
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    esperada = normalizar_huella_tls(huella_tls or "")
+    if esperada:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE        # se verifica la huella fijada a mano
+    else:
+        ctx.load_default_certs()
+    try:
+        sock = ctx.wrap_socket(crudo, server_hostname=host if not esperada else None)
+    except (ssl.SSLError, OSError) as e:
+        crudo.close()
+        raise ErrorProtocolo(f"No se pudo establecer TLS con el servidor ({e})")
+    if esperada:
+        real = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+        if not hmac.compare_digest(real, esperada):
+            sock.close()
+            raise ErrorProtocolo("La huella TLS del servidor intermediario NO coincide. "
+                                 "Posible suplantación: conexión cancelada.")
+    return sock
+
+
+def _auth(clave: str, reto: bytes) -> str:
+    if not clave:
+        return ""
+    return b64(hmac.new(clave.encode("utf-8"), b"PR2-relay" + reto, hashlib.sha256).digest())
+
+
+def _leer_reto(sock) -> bytes:
+    hola = leer_linea_json(sock)
+    if hola.get("app") != APP or hola.get("v") != 2:
+        raise ErrorProtocolo("El servidor intermediario no es compatible (actualizalo)")
+    reto = de_b64(hola.get("reto"))
+    if len(reto) != 32:
+        raise ErrorProtocolo("Servidor intermediario inválido")
+    return reto
+
+
+def conectar_por_relay(cfg, id_destino: str, espera: float = 25.0) -> socket.socket:
+    sock = _abrir_relay(cfg["relay_host"], cfg["relay_puerto"], cfg["relay_tls"],
+                        cfg["relay_huella_tls"])
+    try:
+        sock.settimeout(espera)
+        reto = _leer_reto(sock)
+        enviar_linea_json(sock, {"op": "conectar", "id": id_destino,
+                                 "auth": _auth(cfg.relay_clave(), reto)})
+        resp = leer_linea_json(sock)
+    except (OSError, ErrorProtocolo) as e:
+        sock.close()
+        if isinstance(e, ErrorProtocolo) and not isinstance(e, ConexionCerrada):
+            raise
+        raise ErrorProtocolo("El servidor intermediario no respondió")
+    if not resp.get("ok"):
+        sock.close()
+        raise ErrorProtocolo(resp.get("motivo") or "El servidor rechazó la conexión")
+    return sock
+
+
+class ClienteRelay(threading.Thread):
+    """Mantiene este equipo registrado en el servidor intermediario."""
+
+    def __init__(self, cfg, identidad, al_conectar, al_estado):
+        super().__init__(daemon=True, name="relay")
+        self.cfg = cfg
+        self.identidad = identidad
+        self.al_conectar = al_conectar
+        self.al_estado = al_estado
+        self.activo = True
+        self.sock = None
+
+    def run(self):
+        espera = 3
+        while self.activo:
+            try:
+                self.al_estado("conectando", "")
+                self._sesion()
+                espera = 3
+            except (OSError, ConexionCerrada):
+                self.al_estado("error", "Sin conexión con el servidor")
+                espera = min(60, espera * 2)
+            except ErrorProtocolo as e:
+                log.warning("Relay: %s", e)
+                self.al_estado("error", str(e))
+                espera = 60
+            except Exception:
+                log.exception("Relay: error inesperado")
+                self.al_estado("error", "Error inesperado (ver registro)")
+                espera = 60
+            finally:
+                self._cerrar()
+            fin = time.monotonic() + espera
+            while self.activo and time.monotonic() < fin:
+                time.sleep(0.2)
+
+    def _cerrar(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _sesion(self):
+        cfg = self.cfg
+        self.sock = _abrir_relay(cfg["relay_host"], cfg["relay_puerto"], cfg["relay_tls"],
+                                 cfg["relay_huella_tls"])
+        self.sock.settimeout(15)
+        reto = _leer_reto(self.sock)
+        firma = self.identidad.firmar(b"PR2-relay-registro" + reto + cfg["id"].encode())
+        enviar_linea_json(self.sock, {"op": "registrar", "id": cfg["id"],
+                                      "ident": b64(self.identidad.publica), "firma": b64(firma),
+                                      "auth": _auth(cfg.relay_clave(), reto)})
+        resp = leer_linea_json(self.sock)
+        if not resp.get("ok"):
+            raise ErrorProtocolo(resp.get("motivo") or "Registro rechazado")
+        log.info("Registrado en el servidor intermediario %s", cfg["relay_host"])
+        self.al_estado("conectado", "")
+        self.sock.settimeout(1.0)
+        ultimo_ping = ultimo_dato = time.monotonic()
+        buf = b""
+        while self.activo:
+            if time.monotonic() - ultimo_ping > 25:
+                enviar_linea_json(self.sock, {"op": "ping"})
+                ultimo_ping = time.monotonic()
+            if time.monotonic() - ultimo_dato > 80:
+                raise ConexionCerrada("Servidor sin respuesta")
+            try:
+                trozo = self.sock.recv(4096)
+            except socket.timeout:
+                continue
+            except ssl.SSLWantReadError:
+                continue
+            if not trozo:
+                raise ConexionCerrada("Servidor desconectado")
+            ultimo_dato = time.monotonic()
+            buf += trozo
+            if len(buf) > 65536:
+                raise ErrorProtocolo("Respuesta inválida del servidor")
+            while b"\n" in buf:
+                linea, buf = buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(linea.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(msg, dict) and msg.get("op") == "entrante":
+                    threading.Thread(target=self._unir, daemon=True, name="relay-unir",
+                                     args=(str(msg.get("token", ""))[:64],
+                                           str(msg.get("origen", "internet"))[:64])).start()
+
+    def _unir(self, token, origen):
+        cfg = self.cfg
+        try:
+            sock = _abrir_relay(cfg["relay_host"], cfg["relay_puerto"], cfg["relay_tls"],
+                                cfg["relay_huella_tls"])
+            sock.settimeout(15)
+            reto = _leer_reto(sock)
+            enviar_linea_json(sock, {"op": "unir", "token": token,
+                                     "auth": _auth(cfg.relay_clave(), reto)})
+            resp = leer_linea_json(sock)
+            if not resp.get("ok"):
+                sock.close()
+                return
+        except (OSError, ErrorProtocolo):
+            log.warning("No se pudo atender una conexión entrante por el servidor", exc_info=True)
+            return
+        try:
+            self.al_conectar(sock, f"{origen} (vía servidor)")
+        except Exception:
+            log.exception("Error en sesión entrante por el servidor")
+            sock.close()
+
+    def detener(self):
+        self.activo = False
+        self._cerrar()
+
+
+# ================================================================= búsqueda LAN
+class RespondedorLAN(threading.Thread):
+    def __init__(self, obtener_datos):
+        super().__init__(daemon=True, name="busqueda-lan")
+        self.obtener_datos = obtener_datos
+        self.activo = True
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        puerto_exclusivo(self.sock)
+        try:
+            self.sock.bind(("0.0.0.0", PUERTO_DESCUBRIMIENTO))
+        except OSError:
+            self.sock.close()
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.bind(("0.0.0.0", PUERTO_DESCUBRIMIENTO))
+        self._ultimas = {}
+
+    def run(self):
+        while self.activo:
+            try:
+                datos, origen = self.sock.recvfrom(512)
+            except OSError:
+                break
+            if not datos.startswith(PREGUNTA):
+                continue
+            ahora = time.monotonic()
+            if ahora - self._ultimas.get(origen[0], 0) < 0.3:      # anti-inundación
+                continue
+            self._ultimas[origen[0]] = ahora
+            if len(self._ultimas) > 1000:
+                self._ultimas.clear()
+            try:
+                self.sock.sendto(json.dumps(dict(self.obtener_datos(), app=APP)).encode(), origen)
+            except OSError:
+                pass
+
+    def detener(self):
+        self.activo = False
+        for accion in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.sock.close):
+            try:
+                accion()
+            except OSError:
+                pass
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(2)
+
+
+def ip_local() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+def _destinos_broadcast():
+    destinos = {"255.255.255.255"}
+    ips = set()
+    try:
+        ips.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    ips.add(ip_local())
+    for ip in ips:
+        if not ip.startswith("127."):
+            destinos.add(ip.rsplit(".", 1)[0] + ".255")
+    return destinos
+
+
+def buscar_equipos(espera: float = 1.2, destinos=None):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(0.2)
+    for d in (destinos or _destinos_broadcast()):
+        try:
+            s.sendto(PREGUNTA, (d, PUERTO_DESCUBRIMIENTO))
+        except OSError:
+            pass
+    vistos, fin = {}, time.monotonic() + espera
+    while time.monotonic() < fin:
+        try:
+            datos, origen = s.recvfrom(2048)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            info = json.loads(datos.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if (isinstance(info, dict) and info.get("app") == APP and str(info.get("id", "")).isdigit()
+                and isinstance(info.get("puerto"), int)):
+            info["ip"] = origen[0]
+            info["nombre"] = str(info.get("nombre", "?"))[:64]
+            vistos[str(info["id"])] = info
+    s.close()
+    return sorted(vistos.values(), key=lambda i: i["nombre"].lower())
+
+
+def es_id(texto: str) -> bool:
+    limpio = texto.replace(" ", "").replace("-", "")
+    return limpio.isdigit() and len(limpio) == 9
+
+
+def separar_host_puerto(texto: str, puerto_def: int):
+    texto = texto.strip()
+    if texto.count(":") == 1:
+        h, p = texto.split(":")
+        if p.isdigit() and 0 < int(p) < 65536:
+            return h.strip(), int(p)
+    return texto, puerto_def

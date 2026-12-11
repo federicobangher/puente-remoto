@@ -1,0 +1,7 @@
+dist/
+portable/
+build_portable/
+__pycache__/
+*.pyc
+servidor_relay/ids_registrados.json
+hallazgos.txt

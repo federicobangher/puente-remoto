@@ -1,0 +1,127 @@
+﻿==============================================================
+  INFORME DE AUDITORÍA - PUENTE REMOTO 1.0 -> 2.0
+  Herramienta creada por Federico Bangher
+  Fecha: 11/12/2026
+==============================================================
+
+1. ALCANCE
+----------
+Revisión completa del código de la versión 1.0 (cliente, equipo
+controlado, protocolo, servidor intermediario, instalador) en cuatro
+ejes: seguridad, errores, rendimiento y estructura/usabilidad. Se
+reescribió el programa como versión 2.0 corrigiendo todos los hallazgos.
+
+Resultado: 36 hallazgos (1 crítico, 5 altos, el resto medios y bajos).
+Todos corregidos en la 2.0.
+Verificación: 51 pruebas automáticas + prueba de la interfaz, todas OK.
+
+
+2. HALLAZGOS Y CORRECCIONES
+---------------------------
+SEGURIDAD
+S1  ALTA   La autenticación (HMAC de una clave derivada) permitía a un
+           atacante en el medio probar contraseñas sin límite fuera de
+           línea. -> SPAKE2: un solo intento por conexión, sin diccionario.
+S2  ALTA   El equipo controlado no tenía identidad verificable.
+           -> Claves Ed25519 por equipo, saludo firmado, huella visible,
+              equipos conocidos y alerta ante cambios.
+S3  ALTA   Clave del servidor intermediario y token de registro viajaban
+           en texto plano. -> Desafío-respuesta HMAC, registro firmado con
+              Ed25519 y TLS con huella fijada.
+S4  ALTA   Secretos en texto plano en %APPDATA%. -> DPAPI de Windows.
+S5  ALTA   Recepción de archivos sin límites (llenado de disco) ni
+           integridad. -> Tamaño máximo, control de espacio, SHA-256,
+              nombres neutralizados (rutas y nombres reservados de Windows).
+S6  MEDIA  Sin permisos por sesión. -> Control, portapapeles y archivos
+           elegidos al aceptar y modificables en vivo; el equipo
+           controlado los hace cumplir (no confía en el visor).
+S7  MEDIA  El portapapeles del controlado se enviaba sin permiso.
+S8  MEDIA  Sin re-clave tras autenticar. -> Claves de sesión derivadas de
+           X25519 + SPAKE2.
+S9  MEDIA  Sin auditoría. -> Registro JSON con cadena SHA-256, rotación,
+           visor de historial y verificación de integridad.
+S10 MEDIA  Contraseña temporal fija durante toda la ejecución.
+           -> Se renueva al terminar cada sesión.
+S11 MEDIA  Sin administración centralizada. -> Política en ProgramData
+           con permisos sólo para administradores.
+S12 MEDIA  Servidor: contador de conexiones erróneo, sin límite por IP,
+           túneles sin vencimiento. -> Corregido + límites + sandbox.
+S13 MEDIA  Dependencias sin versión ni verificación. -> Versiones exactas
+           con hashes SHA-256 (--require-hashes); Python verificado por
+           firma Authenticode.
+S14 BAJA   Puerto UDP compartible en Windows. -> SO_EXCLUSIVEADDRUSE.
+S15 BAJA   Saludo previo a autenticar aceptaba 32 MB. -> 64 KB.
+S16 BAJA   Clave fija débil permitida. -> Mínimo 10 (configurable por
+           política), letras y números.
+S17 BAJA   Sin corte por inactividad. -> Opcional / por política.
+S18 BAJA   Mensajes repetidos o alterados: ya se detectaban; ahora con
+           pruebas automáticas que lo verifican.
+S19 BAJA   PBKDF2 con 200.000 iteraciones. -> 310.000 (OWASP).
+
+ERRORES
+B1  CRÍTICA Si fallaba la captura durante el saludo o se rechazaba una
+            conexión, el equipo quedaba "ocupado" para siempre.
+B2  MEDIA   Con la pantalla bloqueada al conectar, la sesión fallaba.
+B3  MEDIA   Parámetros del visor leídos sin bloqueo (condición de carrera).
+B4  MEDIA   Servidor: conexiones "unir" con token vencido quedaban abiertas.
+B5  BAJA    Errores silenciados sin registro. -> Todo va a puente.log.
+B6  BAJA    Puertos sin validar al cargar la configuración.
+B7  BAJA    Archivos a medias al cortar la sesión. -> Se borran.
+B8  BAJA    Cerrar la escucha no liberaba el puerto en algunos sistemas.
+
+RENDIMIENTO
+R1  Calidad fija. -> Modo Automático (calidad y cuadros por segundo según
+    la demora real de confirmación).
+R2  Comparación de imagen por canal. -> Un entero de 32 bits por pixel.
+R3  Decodificación sin topes. -> Validación de tamaños y formato JPEG.
+
+ESTRUCTURA
+E1  Módulos sueltos. -> Paquete "puente" en capas: seguridad (protocolo,
+    identidad, secretos, registro), red, sesiones, interfaz. Pruebas
+    incluidas. Migración automática de la configuración 1.0.
+
+USABILIDAD
+U1 Libreta con favoritos e historial.  U2 Cartel con tiempo de sesión y
+"Permitir mouse y teclado".  U3 Candado y huella en el visor.
+U4 Capturas de pantalla.  U5 Instalación y desinstalación silenciosas.
+
+
+3. DISEÑO CRIPTOGRÁFICO (2.0)
+-----------------------------
+  Saludo:     X25519 efímero + nonces de 256 bits; el controlado firma con
+              Ed25519 el hash del saludo del visor + el suyo.
+  Canal:      HKDF-SHA256 -> AES-256-GCM, una clave por dirección,
+              contador como nonce (rechaza repeticiones y alteraciones).
+  Contraseña: PBKDF2-SHA256 (310.000) + SPAKE2 (Ed25519), identidades
+              atadas a la transcripción; confirmación mutua por HMAC.
+  Sesión:     re-clave con HKDF(secreto SPAKE2) atado al saludo.
+  Reposo:     DPAPI (usuario actual) para identidad y claves.
+  Bloqueo:    5 contraseñas incorrectas por origen o 30 en total en 5 min.
+
+
+4. RIESGOS QUE QUEDAN Y RECOMENDACIONES
+---------------------------------------
+  - Primer contacto (confianza en el primer uso): la primera vez se
+    acepta la huella del equipo. Para máxima seguridad confirmá la huella
+    por teléfono la primera vez. (La contraseña SPAKE2 igual impide la
+    suplantación si el atacante no la conoce.)
+  - Firma de código: el .exe portable no está firmado. Para distribuirlo
+    en una empresa conviene un certificado de firma de código (evita
+    falsos positivos de antivirus como Avast).
+  - Pantalla de bloqueo / UAC: requiere un servicio de Windows con
+    privilegios de sistema (no incluido a propósito: amplía la superficie
+    de ataque; evaluar para una versión futura).
+  - Esta revisión fue hecha sobre el código y probada automáticamente en
+    un entorno simulado. Antes de un uso empresarial crítico se recomienda
+    una prueba de penetración externa y un piloto con pocas PCs.
+  - Mantener actualizadas las dependencias (revisar avisos de seguridad
+    de cryptography y Pillow) y regenerar requirements.txt con hashes.
+
+
+5. VERIFICACIÓN
+---------------
+  pruebas/prueba_integral.py   78 verificaciones (cifrado, alteración,
+                               repetición, SPAKE2, huellas, permisos,
+                               archivos, política, auditoría, bloqueo,
+                               servidor con TLS, robo de ID, etc.)
+  pruebas/prueba_interfaz.py   interfaz completa (requiere pantalla).

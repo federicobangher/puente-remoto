@@ -1,0 +1,601 @@
+"""Pruebas automáticas de Puente Remoto 2 (sin interfaz gráfica).
+
+Uso:  python pruebas/prueba_integral.py
+"""
+import datetime
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(AQUI, "..", "app"))
+RELAY = os.path.join(AQUI, "..", "servidor_relay", "relay.py")
+
+import numpy as np  # noqa: E402
+from PIL import Image, ImageDraw  # noqa: E402
+
+from puente import cliente, registro  # noqa: E402
+from puente import protocolo as P  # noqa: E402
+from puente.config import Configuracion, Politica  # noqa: E402
+from puente.identidad import EquiposConocidos, Identidad  # noqa: E402
+from puente.plataforma import EntradaNula  # noqa: E402
+from puente.red import buscar_equipos  # noqa: E402
+from puente.servicio import Servicio  # noqa: E402
+
+TMP = tempfile.mkdtemp(prefix="puente_prueba_")
+FALLAS, TOTAL = [], [0]
+
+
+def ok(cond, texto):
+    TOTAL[0] += 1
+    print(("  OK    " if cond else "  FALLA ") + texto)
+    if not cond:
+        FALLAS.append(texto)
+
+
+def esperar(cond, t=6.0):
+    fin = time.time() + t
+    while time.time() < fin:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class CapturaFalsa:
+    t0 = time.time()
+
+    def monitores(self):
+        return [{"left": 0, "top": 0, "width": 3840, "height": 1080},
+                {"left": 0, "top": 0, "width": 1920, "height": 1080},
+                {"left": 1920, "top": 0, "width": 1920, "height": 1080}]
+
+    def capturar(self, indice):
+        img = Image.new("RGB", (1920, 1080), (30, 30, 30))
+        x = int((time.time() - self.t0) * 300) % 1700
+        ImageDraw.Draw(img).rectangle([x, 300, x + 200, 500], fill=(220, 40, 40))
+        return img
+
+    def cerrar(self):
+        pass
+
+
+class UIFalsa:
+    def __init__(self):
+        self.consentir, self.permisos = True, {"control": True, "portapapeles": True, "archivos": True}
+        self.preguntas, self.portapapeles, self.archivos, self.eventos = 0, [], [], []
+
+    def estado_red_cambiado(self):
+        pass
+
+    def pedir_consentimiento(self, sesion):
+        self.preguntas += 1
+        return self.consentir, dict(self.permisos)
+
+    def sesion_iniciada(self, s):
+        self.eventos.append("inicio")
+
+    def sesion_terminada(self, s, motivo):
+        self.eventos.append("fin:" + motivo)
+
+    def poner_portapapeles(self, t):
+        self.portapapeles.append(t)
+
+    def archivo_recibido(self, r):
+        self.archivos.append(r)
+
+    def password_cambiada(self):
+        self.eventos.append("password")
+
+    def bloqueo_cambiado(self, s, bloqueada):
+        self.eventos.append(f"bloqueo:{bloqueada}")
+
+
+def nueva_cfg(nombre, politica=None, **extra):
+    carpeta = os.path.join(TMP, nombre)
+    os.makedirs(carpeta, exist_ok=True)
+    c = Configuracion(carpeta, politica or Politica(os.path.join(TMP, "no_existe.json")))
+    c["nombre"] = nombre
+    for k, v in extra.items():
+        c[k] = v
+    return c
+
+
+def bucle_ack(s):
+    def f():
+        while s.activo:
+            if s.nuevo:
+                s.confirmar_mostrado()
+            time.sleep(0.01)
+    threading.Thread(target=f, daemon=True).start()
+
+
+def cert_autofirmado(carpeta):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    clave = ec.generate_private_key(ec.SECP256R1())
+    nombre = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "relay-prueba")])
+    ahora = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(nombre).issuer_name(nombre)
+            .public_key(clave.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(ahora - datetime.timedelta(days=1))
+            .not_valid_after(ahora + datetime.timedelta(days=30)).sign(clave, hashes.SHA256()))
+    rc, rk = os.path.join(carpeta, "c.pem"), os.path.join(carpeta, "k.pem")
+    with open(rc, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(rk, "wb") as f:
+        f.write(clave.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption()))
+    import hashlib
+    return rc, rk, hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def prueba_actualizacion():
+    """Servidor local que imita a GitHub + firmas con el mismo formato que Firmar.cmd."""
+    import base64
+    import hashlib
+    import http.server
+    import zipfile
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from puente import actualizacion as A
+
+    print("I) Actualización desde GitHub (simulado)")
+    ok(A.es_mas_nueva("2.10.0", "2.9.9") and not A.es_mas_nueva("2.3.0", "2.3.0")
+       and not A.es_mas_nueva("basura", "1.0.0"), "comparación de versiones")
+    # entrega real armada con herramientas/empaquetar.py
+    dist = os.path.join(TMP, "dist")
+    subprocess.run([sys.executable, os.path.join(AQUI, "..", "herramientas", "empaquetar.py"), "--salida", dist],
+                   check=True, stdout=subprocess.DEVNULL)
+    from puente import VERSION
+    nombre = f"PuenteRemoto-{VERSION}.zip"
+    zip_ruta = os.path.join(dist, nombre)
+    with zipfile.ZipFile(zip_ruta) as z:
+        nombres = z.namelist()
+        bat = z.read(f"PuenteRemoto_v{VERSION}/INSTALAR.bat")
+        ps1 = z.read(f"PuenteRemoto_v{VERSION}/instalador/instalar.ps1")
+    ok(b"\r\n" in bat and ps1.startswith(b"\xef\xbb\xbf"), "entrega con formato de Windows (CRLF, BOM)")
+    ok(not any("Firmar" in n or "herramientas" in n or "__pycache__" in n for n in nombres),
+       "la entrega no incluye herramientas de firma ni basura")
+    ok(os.path.exists(os.path.join(dist, "notas.md")), "notas de la versión desde CAMBIOS.txt")
+
+    clave = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    pub = clave.public_key().public_numbers()
+    modulo = pub.n.to_bytes(384, "big")
+    id_clave = hashlib.sha256(modulo).hexdigest()[:16]
+    linea = f"{id_clave} {base64.b64encode(modulo).decode()} {base64.b64encode(pub.e.to_bytes(3, 'big')).decode()} prueba"
+    ruta_claves = os.path.join(TMP, "claves.txt")
+    open(ruta_claves, "w").write("# prueba\n" + linea + "\n")
+    claves = A.claves_de_firma(ruta_claves)
+    ok(len(claves) == 1, "lectura de claves de firma")
+
+    def firmar(archivo, version, sha):
+        f = clave.sign(A.mensaje_firma(archivo, version, sha), padding.PKCS1v15(), hashes.SHA256())
+        return (f"{A.CABECERA_FIRMA}\narchivo: {archivo}\nversion: {version}\nsha256: {sha}\n"
+                f"clave: {id_clave}\nfirma: {base64.b64encode(f).decode()}\n")
+
+    datos_zip = open(zip_ruta, "rb").read()
+    sha = hashlib.sha256(datos_zip).hexdigest()
+    nueva = "99.0.0"
+    nombre_n = f"PuenteRemoto-{nueva}.zip"
+    archivos = {nombre_n: datos_zip, nombre_n + ".sha256": f"{sha}  {nombre_n}\n".encode()}
+    estado = {"firma": None}
+
+    class Manejador(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            if self.path.endswith("/releases/latest"):
+                assets = [{"name": n, "browser_download_url": f"{base}/d/{n}"} for n in archivos]
+                if estado["firma"]:
+                    assets.append({"name": nombre_n + ".firma", "browser_download_url": f"{base}/d/{nombre_n}.firma"})
+                cuerpo = json.dumps({"tag_name": "v" + nueva, "body": "Novedades", "assets": assets,
+                                     "html_url": base}).encode()
+            elif self.path.startswith("/d/"):
+                n = self.path[3:]
+                cuerpo = estado["firma"].encode() if n.endswith(".firma") else archivos.get(n)
+                if cuerpo is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(cuerpo)))
+            self.end_headers()
+            self.wfile.write(cuerpo)
+
+    servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Manejador)
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    A.API = f"http://127.0.0.1:{servidor.server_port}"
+    original = A.claves_de_firma
+    A.claves_de_firma = lambda ruta=None: claves
+    try:
+        info = A.buscar()
+        ok(info["nueva"] and info["version"] == nueva and not info["firmada"], "encuentra la versión nueva")
+        puede, motivo = A.puede_instalarse_sola(info)
+        ok(not puede and "firmada" in motivo, f"sin firma no se instala sola: {motivo}")
+        try:
+            A.descargar_y_verificar(info)
+            ok(False, "sin firma")
+        except A.ErrorActualizacion as e:
+            ok("no está firmada" in str(e), "la descarga sin firma se rechaza")
+        estado["firma"] = firmar(nombre_n, "98.0.0", sha)          # firma de OTRA versión
+        info = A.buscar()
+        try:
+            A.descargar_y_verificar(info)
+            ok(False, "firma de otra versión")
+        except A.ErrorActualizacion as e:
+            ok("otra versión" in str(e), "firma de otra versión rechazada")
+        estado["firma"] = firmar(nombre_n, nueva, sha)
+        info = A.buscar()
+        ok(A.puede_instalarse_sola(info)[0], "firmada: se puede instalar sola")
+        ruta = A.descargar_y_verificar(info)
+        ps1 = A.preparar_instalador(ruta)
+        ok(ps1.endswith(os.path.join("instalador", "instalar.ps1")), "descarga verificada y lista para instalar")
+        archivos[nombre_n] = datos_zip[:-10] + b"0123456789"      # alguien cambió el archivo
+        try:
+            A.descargar_y_verificar(A.buscar())
+            ok(False, "archivo alterado")
+        except A.ErrorActualizacion as e:
+            ok("SHA-256" in str(e), "archivo alterado rechazado")
+        archivos[nombre_n] = datos_zip
+        otra = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+        f = otra.sign(A.mensaje_firma(nombre_n, nueva, sha), padding.PKCS1v15(), hashes.SHA256())
+        estado["firma"] = firmar(nombre_n, nueva, sha).rsplit("firma: ", 1)[0] + "firma: " + base64.b64encode(f).decode()
+        try:
+            A.descargar_y_verificar(A.buscar())
+            ok(False, "firma falsa")
+        except A.ErrorActualizacion as e:
+            ok("NO es válida" in str(e), "firma hecha con otra clave rechazada")
+        malo = os.path.join(TMP, "malo.zip")
+        with zipfile.ZipFile(malo, "w") as z:
+            z.writestr("../../fuera.txt", "x")
+        try:
+            A.preparar_instalador(malo)
+            ok(False, "zip malicioso")
+        except A.ErrorActualizacion:
+            ok(True, "un .zip con rutas peligrosas se rechaza")
+    finally:
+        A.claves_de_firma = original
+        servidor.shutdown()
+
+
+def main():
+    registro.configurar(TMP, "prueba")
+    print("A) Unidades")
+    ok(P.es_password_temporal("abcd-ef23") and P.es_password_temporal("ABCD EF23"), "formato temporal")
+    ok(not P.es_password_temporal("MiClave2026!"), "clave fija no es temporal")
+    ok(P.problemas_clave_fija("corta1") and not P.problemas_clave_fija("ClaveSegura2026"), "reglas de clave fija")
+    for i in range(5):
+        registro.auditar("prueba", n=i)
+    ok(registro.verificar_auditoria()[0], "auditoría íntegra")
+    ruta_aud = os.path.join(registro.carpeta_registros(), "auditoria.log")
+    lineas = open(ruta_aud, encoding="utf-8").readlines()
+    alterada = lineas[:]
+    alterada[2] = alterada[2].replace('"n": 2', '"n": 9')
+    copia = os.path.join(TMP, "aud_alterada.log")
+    open(copia, "w", encoding="utf-8").writelines(alterada)
+    ok(not registro.verificar_auditoria(copia)[0], "detecta auditoría modificada")
+    open(copia, "w", encoding="utf-8").writelines(lineas[:2] + lineas[3:])
+    ok(not registro.verificar_auditoria(copia)[0], "detecta línea borrada")
+    import struct
+    k1, k2 = os.urandom(32), os.urandom(32)
+    a, b = socket.socketpair()
+    ca, cb = P.Canal(a), P.Canal(b)
+    ca.activar_cifrado(k1, k2)
+    ca.enviar(P.T_PORTAPAPELES, b"dato secreto")
+    cifrado = cb.recibir_crudo()
+    ok(b"dato secreto" not in cifrado, "los datos viajan cifrados")
+
+    def entregar(paquetes):
+        x, y = socket.socketpair()
+        rx = P.Canal(x)
+        rx.activar_cifrado(k2, k1)
+        for p in paquetes:
+            y.sendall(struct.pack("!I", len(p)) + p)
+        resultados = []
+        for _ in paquetes:
+            try:
+                resultados.append(rx.recibir())
+            except P.ErrorProtocolo:
+                resultados.append("error")
+                break
+        return resultados
+    ok(entregar([cifrado])[0] == (P.T_PORTAPAPELES, b"dato secreto"), "mensaje íntegro se acepta")
+    alterado = bytearray(cifrado)
+    alterado[5] ^= 1
+    ok(entregar([bytes(alterado)]) == ["error"], "un bit alterado corta la conexión")
+    ok(entregar([cifrado, cifrado])[1] == "error", "mensaje repetido (replay) se rechaza")
+    pol_ruta = os.path.join(TMP, "politica.json")
+    json.dump({"permitir_desatendido": False, "relay_host": "relay.empresa.com",
+               "organizacion": "ACME", "inactividad_min": "x"}, open(pol_ruta, "w"))
+    cfg_p = nueva_cfg("politica", Politica(pol_ruta), desatendido_activo=True)
+    ok(cfg_p["relay_host"] == "relay.empresa.com" and cfg_p.bloqueado("relay_host"), "política fija servidor")
+    ok(cfg_p["desatendido_activo"] is False and cfg_p.bloqueado("desatendido_activo"), "política prohíbe desatendido")
+    ok(cfg_p["inactividad_min"] == 0, "política ignora valores con tipo inválido")
+    cfg_p.fijar_relay_clave("secreta")
+    cfg_p.guardar()
+    crudo = open(cfg_p.ruta, encoding="utf-8").read()
+    ok("secreta" not in crudo, "clave del servidor no queda en texto plano en config.json")
+
+    print("B) Sesión directa")
+    entrada, ui = EntradaNula(), UIFalsa()
+    cfg_a = nueva_cfg("anfitrion", puerto=17070)
+    ident_a = Identidad(cfg_a.carpeta)
+    srv = Servicio(cfg_a, ident_a, ui, fabrica_captura=CapturaFalsa, entrada=entrada)
+    srv.iniciar()
+    cfg_v = nueva_cfg("visor")
+    conocidos = EquiposConocidos(cfg_v.carpeta)
+    ok(srv.escucha is not None, f"escucha LAN: {srv.estado_lan}")
+
+    def con(pw, destino="127.0.0.1:17070", **kw):
+        return cliente.conectar(destino, pw, cfg_v, conocidos, **kw)
+
+    try:
+        con("mala-cla9")
+        ok(False, "contraseña mala debería fallar")
+    except P.ErrorProtocolo as e:
+        ok("Contraseña incorrecta" in str(e), f"contraseña incorrecta: {e}")
+    ok(not conocidos.datos, "no se guarda la huella si la autenticación falla")
+
+    ui.consentir = False
+    try:
+        con(srv.password)
+        ok(False, "rechazo")
+    except P.ErrorProtocolo as e:
+        ok("rechazó" in str(e), f"rechazo del usuario: {e}")
+    ui.consentir = True
+
+    ui.permisos = {"control": True, "portapapeles": True, "archivos": True}
+    pw_antes = srv.password
+    s = con(pw_antes.upper().replace("-", " "))       # mayúsculas y espacios se toleran
+    ok(s.huella == ident_a.huella, f"huella verificada {s.huella}")
+    ok(s.info["estado_identidad"] == "nuevo" and cfg_a["id"] in conocidos.datos, "equipo recordado (TOFU)")
+    s.iniciar()
+    bucle_ack(s)
+    s.fijar_params(monitor=2, max_w=1280, max_h=720, calidad=0, fps=24)
+    ok(esperar(lambda: s.cuadros > 15, 8), f"recibe imagen ({s.cuadros} cuadros)")
+    with s.lock_imagen:
+        arr = np.asarray(s.decod.imagen)
+    ok(arr.shape[:2] == (720, 1280), f"escalado a {arr.shape[1]}x{arr.shape[0]}")
+    ok(((arr[:, :, 0] > 170) & (arr[:, :, 1] < 100)).sum() > 1000, "contenido correcto")
+    s.mover(0, 0)
+    s.mover(65535, 65535)
+    s.boton(1, True, 32768, 32768)
+    s.boton(1, False, 32768, 32768)
+    s.tecla(0x41, True)
+    s.tecla(0x41, False)
+    s.tecla(0x10, True)
+    ok(esperar(lambda: len(entrada.registro) >= 7), "llega mouse y teclado")
+    reg = entrada.registro[:]
+    ok(reg[0] == ("mover", 1920, 0) and reg[1] == ("mover", 3839, 1079), "coordenadas en monitor 2")
+
+    s.portapapeles("texto ñ copiado")
+    ok(esperar(lambda: ui.portapapeles == ["texto ñ copiado"]), "portapapeles")
+
+    datos = os.urandom(2_500_000)
+    from puente.anfitrion import nombre_seguro
+    ok(nombre_seguro("..\\..\\Windows\\evil.bin") == "evil.bin" and nombre_seguro("CON.txt") != "CON.txt",
+       "nombres de archivo peligrosos se neutralizan")
+    ruta = os.path.join(TMP, "x.bin")
+    open(ruta, "wb").write(datos)
+    res = []
+    s.al_archivo = lambda o, m: res.append((o, m))
+    s.enviar_archivos([ruta])
+    ok(esperar(lambda: res, 15) and res[0][0], f"archivo enviado y verificado: {res}")
+    if ui.archivos:
+        ok(open(ui.archivos[0], "rb").read() == datos, "contenido idéntico (SHA-256)")
+        os.remove(ui.archivos[0])
+
+    perms = []
+    s.al_permisos = perms.append
+    srv.sesion.cambiar_permisos(control=False)
+    ok(esperar(lambda: perms and not perms[-1]["control"]), "el anfitrión quita el control")
+    ok(("tecla", 0x10, False) in entrada.registro, "al quitar el control se sueltan las teclas")
+    n = len(entrada.registro)
+    s.permisos["control"] = True          # visor malicioso que ignora el permiso
+    s.mover(100, 100)
+    time.sleep(0.4)
+    ok(len(entrada.registro) == n, "el anfitrión ignora la entrada sin permiso")
+
+    try:
+        con(srv.password)
+        ok(False, "ocupado")
+    except P.ErrorProtocolo as e:
+        ok("sesión activa" in str(e), f"una sesión a la vez: {e}")
+
+    s.cerrar()
+    ok(esperar(lambda: any(e.startswith("fin:") for e in ui.eventos)), "fin notificado al anfitrión")
+    ok(esperar(lambda: srv.password != pw_antes), "contraseña temporal renovada tras la sesión")
+
+    print("C) Permisos restringidos y acceso desatendido")
+    ui.permisos = {"control": False, "portapapeles": False, "archivos": False}
+    s2 = con(srv.password)
+    ok(s2.permisos == ui.permisos, "permisos de 'sólo ver' informados al visor")
+    s2.iniciar()
+    res2 = []
+    s2.al_archivo = lambda o, m: res2.append((o, m))
+    s2.permisos["archivos"] = True
+    s2.enviar_archivos([ruta])
+    ok(esperar(lambda: res2, 10) and not res2[0][0], f"archivo rechazado sin permiso: {res2}")
+    s2.cerrar()
+    esperar(lambda: srv.sesion is None)
+    cfg_a["desatendido_activo"] = True
+    cfg_a.fijar_desatendido("ClaveFija2026segura")
+    preguntas = ui.preguntas
+    s3 = con("ClaveFija2026segura")
+    ok(ui.preguntas == preguntas, "clave fija entra sin preguntar")
+    s3.iniciar()
+    ok(esperar(lambda: s3.cuadros > 0), "recibe imagen")
+    srv.cortar_sesion()
+    ok(esperar(lambda: not s3.activo), f"el anfitrión corta: {s3.motivo_fin}")
+    esperar(lambda: srv.sesion is None)
+
+    print("C2) Bloqueo de Windows, cortes de red y reconexión")
+    cfg_a["desatendido_activo"] = False
+    ui.permisos = {"control": True, "portapapeles": True, "archivos": True}
+    ui.consentir = True
+    preguntas = ui.preguntas
+    pw = srv.password
+    s5 = con(pw)
+    s5.iniciar()
+    bucle_ack(s5)
+    avisos = []
+    s5.al_aviso = avisos.append
+    ok(esperar(lambda: s5.cuadros > 0), "sesión para pruebas de bloqueo")
+    entrada.bloqueada = True                     # simula ventana de administrador en foco
+    ok(esperar(lambda: s5.bloqueada and avisos and avisos[-1]["bloqueado"]),
+       "el visor recibe el aviso de bloqueo de Windows")
+    ok("bloqueo:True" in ui.eventos, "el equipo controlado también se entera")
+    entrada.bloqueada = False
+    ok(esperar(lambda: not s5.bloqueada), "el aviso se levanta cuando se cierra la ventana de administrador")
+    # corte brusco de red (sin despedida)
+    s5.activo = False
+    s5.canal.cerrar()
+    ok(esperar(lambda: srv.sesion is None, 40), "el anfitrión detecta el corte")
+    ok(srv.password == pw, "tras un corte de red la contraseña NO cambia (para poder reconectar)")
+    preguntas = ui.preguntas
+    s6 = con(pw)
+    ok(ui.preguntas == preguntas, "la reconexión del mismo visor no vuelve a pedir aceptar")
+    s6.iniciar()
+    ok(esperar(lambda: s6.cuadros > 0), "la sesión reconectada funciona")
+    # reinicio como administrador: el visor debe saber que tiene que reconectar
+    srv.sesion.terminar("Reiniciando como administrador", reconectar=True)
+    ok(esperar(lambda: not s6.activo) and s6.corte_de_red, "el visor recibe la orden de reconectar")
+    esperar(lambda: srv.sesion is None)
+    otro_visor = nueva_cfg("visor_ajeno")
+    preguntas = ui.preguntas
+    s7 = cliente.conectar("127.0.0.1:17070", srv.password, otro_visor, EquiposConocidos(otro_visor.carpeta))
+    ok(ui.preguntas == preguntas + 1, "otro visor distinto SÍ tiene que ser aceptado")
+    s7.cerrar()                                   # cerrar sin haber arrancado
+    ok(esperar(lambda: srv.sesion is None), "cerrar una sesión que no arrancó libera al otro equipo")
+    cfg_a["desatendido_activo"] = True
+
+    print("C3) Puerto ocupado y recuperación sola")
+    ocupante = socket.socket()
+    ocupante.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ocupante.bind(("0.0.0.0", 17090))
+    ocupante.listen(1)
+    cfg_p2 = nueva_cfg("puerto", puerto=17090)
+    srv2 = Servicio(cfg_p2, Identidad(cfg_p2.carpeta), UIFalsa(), fabrica_captura=CapturaFalsa,
+                    entrada=EntradaNula())
+    srv2.iniciar()
+    ok(srv2.escucha is None and "17090" in srv2.estado_lan, f"puerto ocupado informado: {srv2.estado_lan}")
+    ocupante.close()
+    ok(esperar(lambda: srv2.escucha is not None, 10), "al liberarse el puerto se recupera solo")
+    srv2.detener()
+
+    print("D) Suplantación de identidad")
+    otro = Identidad(os.path.join(TMP, "impostor"))
+    srv.identidad = otro
+    try:
+        con(srv.password)
+        ok(False, "cambio de huella")
+    except P.ErrorProtocolo as e:
+        ok("identidad del equipo cambió" in str(e), f"detecta cambio de huella: {e}")
+    srv.identidad = ident_a
+
+    print("E) Una contraseña por intento (sin diccionario offline)")
+    sock = socket.create_connection(("127.0.0.1", 17070))
+    canal = P.Canal(sock)
+    sock.settimeout(10)
+    try:
+        P.saludo_visor(canal, "x", "123456789", "", "mala-ab12", lambda *a: None)
+    except P.ErrorProtocolo as e:
+        ok("incorrecta" in str(e), "PAKE con clave mala falla en el primer intento")
+    canal.cerrar()
+
+    print("F) Bloqueo por fuerza bruta")
+    ultimo = ""
+    for i in range(6):
+        try:
+            con(f"zzzz-zz{i}2")
+        except P.ErrorProtocolo as e:
+            ultimo = str(e)
+    ok("Demasiados intentos" in ultimo, f"bloqueo: {ultimo}")
+    srv._fallos.clear()
+
+    print("G) Búsqueda en la red")
+    eqs = buscar_equipos(0.8, destinos=["127.0.0.1"])
+    ok(any(e["id"] == cfg_a["id"] for e in eqs), f"encontrado: {[e['nombre'] for e in eqs]}")
+
+    print("H) Servidor intermediario con TLS")
+    cert, clave_tls, huella_tls = cert_autofirmado(TMP)
+    ids = os.path.join(TMP, "ids.json")
+    proc = subprocess.Popen([sys.executable, RELAY, "--puerto", "17075", "--clave", "secreto",
+                             "--cert", cert, "--clave-tls", clave_tls, "--archivo-ids", ids],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        time.sleep(1.2)
+        for c in (cfg_a, cfg_v):
+            c["relay_host"], c["relay_puerto"], c["relay_tls"] = "127.0.0.1", 17075, True
+            c["relay_huella_tls"] = huella_tls
+            c.fijar_relay_clave("secreto")
+        cfg_a["escucha_lan"] = False
+        srv.reiniciar_red()
+        ok(esperar(lambda: srv.estado_relay[0] == "conectado", 8), f"registrado con TLS: {srv.estado_relay}")
+        s4 = cliente.conectar(cfg_a["id"], "ClaveFija2026segura", cfg_v, conocidos)
+        s4.iniciar()
+        bucle_ack(s4)
+        ok(esperar(lambda: s4.cuadros > 8, 8), f"sesión por el servidor ({s4.cuadros} cuadros)")
+        s4.cerrar()
+        esperar(lambda: srv.sesion is None)
+        cfg_v["relay_huella_tls"] = "00" * 32
+        try:
+            cliente.conectar(cfg_a["id"], "x", cfg_v, conocidos)
+            ok(False, "huella TLS")
+        except P.ErrorProtocolo as e:
+            ok("huella TLS" in str(e), "rechaza servidor con huella TLS distinta")
+        cfg_v["relay_huella_tls"] = huella_tls
+        cfg_v.fijar_relay_clave("otra")
+        try:
+            cliente.conectar(cfg_a["id"], "x", cfg_v, conocidos)
+            ok(False, "clave servidor")
+        except P.ErrorProtocolo as e:
+            ok("Clave del servidor" in str(e), f"clave del servidor incorrecta: {e}")
+        cfg_v.fijar_relay_clave("secreto")
+        # un impostor intenta registrar el mismo ID con otra identidad
+        imp_cfg = nueva_cfg("impostor2", relay_host="127.0.0.1", relay_puerto=17075, relay_tls=True,
+                            relay_huella_tls=huella_tls)
+        imp_cfg["id"] = cfg_a["id"]
+        imp_cfg.fijar_relay_clave("secreto")
+        estados = []
+        from puente.red import ClienteRelay
+        imp = ClienteRelay(imp_cfg, Identidad(imp_cfg.carpeta), lambda *a: None,
+                           lambda e, d: estados.append((e, d)))
+        imp.start()
+        ok(esperar(lambda: any(e == "error" for e, _ in estados), 8),
+           f"robo de ID rechazado: {[d for e, d in estados if e == 'error'][:1]}")
+        imp.detener()
+    finally:
+        proc.terminate()
+        salida = proc.communicate(timeout=5)[0].decode(errors="replace")
+        print("     relay:", " | ".join(salida.strip().splitlines()[-3:]))
+
+    srv.detener()
+    prueba_actualizacion()
+    ok(registro.verificar_auditoria()[0], "auditoría íntegra al final")
+    eventos = {e["evento"] for e in registro.leer_auditoria(1000)}
+    ok({"sesion_inicio", "sesion_fin", "archivo_recibido", "contrasena_incorrecta",
+        "conexion_rechazada", "bloqueo_por_intentos", "huella_cambiada"} <= eventos,
+       "eventos auditados")
+    print()
+    print(f"RESULTADO: {TOTAL[0] - len(FALLAS)}/{TOTAL[0]} correctas" +
+          ("" if not FALLAS else f" — FALLAS: {FALLAS}"))
+    return 1 if FALLAS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

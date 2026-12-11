@@ -1,0 +1,185 @@
+# Publicación automática de Puente Remoto (el mismo esquema que Actualizador).
+# Cuando llega a main una versión (app/puente/__init__.py) que todavía no está publicada:
+#   1) prueba todo en Linux (con interfaz) y en Windows real (DPAPI, hashes de las librerías,
+#      sintaxis de los guiones con Windows PowerShell 5.1 y la firma propia),
+#   2) arma la versión portable (.exe) en Windows,
+#   3) publica la versión en GitHub (Releases) con sus SHA-256.
+# Después Fede la firma en su PC con Firmar.cmd y los equipos se actualizan solos.
+# Si la versión ya está publicada, sólo prueba.
+# Herramienta creada por Federico Bangher
+name: Publicar
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publicar
+  cancel-in-progress: false
+
+env:
+  LIBRERIAS: cryptography==51.0.1 mss==10.2.0 pillow==13.0.0 numpy==2.5.5 spake2==0.9 pystray==0.19.5 six==1.17.0
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      # Acciones fijadas por su commit (una etiqueta se puede mover)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Preparar
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb > /dev/null
+          python -m pip install --disable-pip-version-check -q $LIBRERIAS python-xlib==0.33 pyflakes
+      - name: Revisión estática
+        run: python -m pyflakes app/puente_remoto.py app/puente servidor_relay/relay.py pruebas herramientas
+      - name: Pruebas automáticas
+        run: python pruebas/prueba_integral.py
+      - name: Prueba de la interfaz
+        env:
+          PYSTRAY_BACKEND: xorg
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" python pruebas/prueba_interfaz.py
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+
+      # Los guiones los ejecuta Windows PowerShell 5.1 en cada PC: un error de sintaxis aparecería recién ahí.
+      - name: Sintaxis de los guiones (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $mal = 0
+          foreach ($f in @(Get-ChildItem -Path instalador, herramientas -Filter *.ps1 -Recurse)) {
+            $tokens = $null; $errores = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errores)
+            foreach ($e in @($errores)) { Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $mal++ }
+          }
+          if ($mal -gt 0) { exit 1 }
+          Write-Host 'Sintaxis correcta.'
+
+      - name: Librerías con hashes verificados (como en cada PC)
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -q --require-hashes --only-binary=:all: -r app/requirements.txt
+          python -c "import mss, PIL, numpy, cryptography, spake2, pystray, tkinter; print('ok')"
+
+      - name: Autoprueba DPAPI
+        shell: pwsh
+        run: python -c "import sys; sys.path.insert(0,'app'); from puente import secretos as S; assert S.METODO=='dpapi'; assert S.desproteger(S.proteger(b'ok'))==b'ok'; print('DPAPI ok')"
+
+      # La firma que hace Firmar.cmd (Windows PowerShell 5.1) tiene que aceptarla el programa (Python).
+      - name: Firma de versiones (clave de prueba)
+        shell: powershell
+        run: |
+          . .\herramientas\Firma.ps1
+          $cert = New-ClaveDeFirma -Nombre $NombreClavePrueba -SinContrasena
+          try {
+            $sha = ('ab' * 32)
+            $texto = New-TextoFirma -Cert $cert -Archivo 'PuenteRemoto-9.9.9.zip' -Version '9.9.9' -Sha256 $sha
+            if (-not (Test-FirmaPropia -Cert $cert -Archivo 'PuenteRemoto-9.9.9.zip' -Version '9.9.9' -Sha256 $sha -Texto $texto)) { throw 'La firma propia no verifica' }
+            $dir = Join-Path $env:RUNNER_TEMP 'firma'
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $dir 'claves.txt'), "# prueba`n$(Get-LineaClavePublica $cert)`n")
+            [IO.File]::WriteAllText((Join-Path $dir 'firma.txt'), $texto, (New-Object Text.UTF8Encoding($false)))
+          } finally { Remove-Item -LiteralPath $cert.PSPath -DeleteKey -Force -ErrorAction SilentlyContinue }
+          python -c @"
+          import sys, os; sys.path.insert(0, 'app')
+          from puente import actualizacion as A
+          d = os.path.join(os.environ['RUNNER_TEMP'], 'firma')
+          claves = A.claves_de_firma(os.path.join(d, 'claves.txt'))
+          texto = open(os.path.join(d, 'firma.txt'), encoding='utf-8').read()
+          assert len(claves) == 1, 'no se leyó la clave'
+          r = A.verificar_firma(texto, 'PuenteRemoto-9.9.9.zip', '9.9.9', 'ab' * 32, claves)
+          assert r is None, r
+          assert A.verificar_firma(texto, 'PuenteRemoto-9.9.9.zip', '9.9.9', 'cd' * 32, claves)
+          assert A.verificar_firma(texto, 'PuenteRemoto-9.9.8.zip', '9.9.9', 'ab' * 32, claves)
+          print('La firma de Windows PowerShell la acepta Puente Remoto')
+          "@
+
+      - name: Pruebas automáticas (Windows real)
+        shell: pwsh
+        run: python pruebas/prueba_integral.py
+
+      - name: Versión portable (PuenteRemoto.exe)
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -q pyinstaller==6.22.3
+          $v = (Select-String -Path app/puente/__init__.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --name PuenteRemoto `
+            --icon app/puente/icono.ico --add-data "app/puente/icono.ico;." --add-data "app/puente/icono.png;." `
+            --paths app --collect-submodules puente --hidden-import pystray._win32 `
+            --distpath portable --workpath build_portable app/puente_remoto.py
+          if (-not (Test-Path portable/PuenteRemoto/PuenteRemoto.exe)) { throw 'No se armó PuenteRemoto.exe' }
+          New-Item -ItemType Directory -Path salida -Force | Out-Null
+          Compress-Archive -Path portable/PuenteRemoto -DestinationPath "salida/PuenteRemoto-$v-portable.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: portable
+          path: salida/*.zip
+          retention-days: 3
+
+  publicar:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: ¿Ya está publicada esta versión?
+        id: version
+        run: |
+          v=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' app/puente/__init__.py)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "La versión v$v ya está publicada: no se hace nada."
+            echo "publicada=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Se publica la versión v$v."
+            echo "publicada=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Armar las entregas
+        if: steps.version.outputs.publicada == 'false'
+        run: python3 herramientas/empaquetar.py --salida dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.version.outputs.publicada == 'false'
+        with:
+          name: portable
+          path: dist
+      - name: Publicar en GitHub
+        if: steps.version.outputs.publicada == 'false'
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          cd dist
+          p="PuenteRemoto-$v-portable.zip"
+          sha256sum "$p" > "$p.sha256"
+          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Puente Remoto $v" --notes-file notas.md \
+            PuenteRemoto-$v.zip PuenteRemoto-$v.zip.sha256 PuenteRemoto-$v.7z PuenteRemoto-$v.7z.sha256 \
+            "$p" "$p.sha256"
+          echo "Publicada: https://github.com/$GITHUB_REPOSITORY/releases/tag/v$v"

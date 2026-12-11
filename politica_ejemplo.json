@@ -1,0 +1,18 @@
+{
+  "organizacion": "Mi Empresa S.A.",
+  "relay_host": "soporte.miempresa.com",
+  "relay_puerto": 7075,
+  "relay_clave": "CAMBIAR-POR-LA-CLAVE-DEL-SERVIDOR",
+  "relay_tls": true,
+  "relay_huella_tls": "pegar-aqui-la-huella-sha256-que-muestra-instalar_relay.sh",
+  "escucha_lan": false,
+  "pedir_confirmacion": true,
+  "permitir_desatendido": false,
+  "permitir_archivos": true,
+  "permitir_portapapeles": true,
+  "permitir_control_saliente": true,
+  "renovar_tras_sesion": true,
+  "inactividad_min": 30,
+  "max_archivo_mb": 2048,
+  "min_largo_clave_fija": 14
+}

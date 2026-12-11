@@ -1,0 +1,199 @@
+"""Prueba de humo de la interfaz (Linux con Xvfb): puerto ocupado y Reintentar,
+conexión a sí misma con permisos, aviso de bloqueo de Windows, corte de red con
+reconexión automática, modo "sólo ver", ícono junto al reloj y diálogos.
+
+Uso:  xvfb-run -s "-screen 0 1600x1000x24" python pruebas/prueba_interfaz.py
+"""
+import os
+import socket
+import sys
+import tempfile
+import tkinter as tk
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(AQUI, "..", "app"))
+os.environ["PUENTE_DATOS"] = tempfile.mkdtemp(prefix="puente_gui_")
+os.environ["PUENTE_POLITICA"] = os.path.join(AQUI, "no_existe.json")
+
+import mss  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from puente.ui import dialogos, principal  # noqa: E402
+
+SALIDA = os.environ.get("CAPTURAS", os.path.join(tempfile.gettempdir(), "capturas_puente"))
+os.makedirs(SALIDA, exist_ok=True)
+errores = []
+
+
+def captura(nombre):
+    with mss.MSS() as s:
+        raw = s.grab(s.monitors[1])
+        Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").save(f"{SALIDA}/{nombre}.png")
+    print("captura", nombre)
+
+
+def falla(texto):
+    print("FALLA:", texto)
+    errores.append(texto)
+
+
+original = dialogos.consentimiento
+
+
+def consentimiento(app, sesion, cfg, segundos, al_responder):
+    d = original(app, sesion, cfg, segundos, al_responder)
+
+    def aceptar():
+        captura("2_consentimiento")
+        for w in d.winfo_children()[0].winfo_children():
+            if w.winfo_class() == "TFrame":
+                for b in w.winfo_children():
+                    if b.cget("text") == "Aceptar":
+                        b.invoke()
+                        return
+        falla("no encontré Aceptar")
+    app.root.after(1200, aceptar)
+    return d
+
+
+dialogos.consentimiento = consentimiento
+principal.dialogos.consentimiento = consentimiento
+principal.puede_elevar = lambda: True          # simula Windows sin permisos de administrador
+
+# Ocupamos el puerto 7070 para probar el aviso y "Reintentar"
+ocupante = socket.socket()
+ocupante.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ocupante.bind(("0.0.0.0", 7070))
+ocupante.listen(1)
+
+app = principal.App()
+app.root.report_callback_exception = lambda *a: (falla(repr(a[1])))
+r = app.root
+r.geometry("+20+20")
+pasos = []
+
+
+def despues(ms, f):
+    r.after(ms, f)
+
+
+def menu_bandeja():
+    return [(i.text, bool(i.checked)) for i in app.bandeja.icono.menu.items if i.visible and i.text]
+
+
+def esperar(cond, ms_max, siguiente, nombre):
+    inicio = [0]
+
+    def revisar():
+        if cond():
+            siguiente()
+        elif inicio[0] >= ms_max:
+            falla(f"tiempo agotado: {nombre}")
+            fin()
+        else:
+            inicio[0] += 200
+            r.after(200, revisar)
+    revisar()
+
+
+def p_puerto():
+    if app.servicio.escucha is not None:
+        falla("no detectó el puerto ocupado")
+    if not app.btn_reintentar.winfo_ismapped():
+        falla("no aparece el botón Reintentar")
+    if not app.btn_admin.winfo_ismapped():
+        falla("no aparece el botón Reiniciar como administrador")
+    print("estado LAN:", app.lbl_lan.cget("text"))
+    captura("0_puerto_ocupado")
+    ocupante.close()
+    app.reintentar_red()
+    esperar(lambda: app.servicio.escucha is not None and not app.btn_reintentar.winfo_ismapped(),
+            8000, p_conectar, "recuperar el puerto con Reintentar")
+
+
+def p_conectar():
+    print("estado LAN tras reintentar:", app.lbl_lan.cget("text"))
+    captura("1_principal")
+    textos = [t for t, _ in menu_bandeja()]
+    if "Reiniciar como administrador" not in textos:
+        falla("el ícono no ofrece reiniciar como administrador")
+    app.var_destino.set("127.0.0.1")
+    app.var_pw.set(app.servicio.password)
+    app.conectar()
+    esperar(lambda: app.visores and app.visores[0].sesion.cuadros > 3, 15000, p_bloqueo, "abrir el visor")
+
+
+def p_bloqueo():
+    v = app.visores[0]
+    v.geometry("1150x700+420+240")
+    app.servicio.sesion.entrada.bloqueada = True
+    esperar(lambda: v.marco_bloqueo.winfo_ismapped() and app.banner_bloqueo.winfo_ismapped(),
+            5000, p_bloqueo2, "mostrar el aviso de bloqueo")
+
+
+def p_bloqueo2():
+    captura("3_bloqueo_windows")
+    app.servicio.sesion.entrada.bloqueada = False
+    esperar(lambda: not app.visores[0].marco_bloqueo.winfo_ismapped(), 5000, p_corte, "levantar el aviso")
+
+
+def p_corte():
+    pasos.append(app.visores[0].sesion)
+    app.servicio.sesion.canal.cerrar()            # corte brusco de red
+    esperar(lambda: any(isinstance(w, dialogos.VentanaReconexion) for w in r.winfo_children()),
+            40000, p_corte2, "abrir la ventana de reconexión")
+
+
+def p_corte2():
+    captura("4_reconectando")
+    esperar(lambda: app.visores and app.visores[0].sesion is not pasos[0]
+            and app.visores[0].sesion.cuadros > 2, 20000, p_solo_ver, "reconectar solo")
+
+
+def p_solo_ver():
+    print("reconectado: cuadros", app.visores[0].sesion.cuadros)
+    if any(isinstance(w, dialogos.VentanaReconexion) and w.winfo_exists() for w in r.winfo_children()):
+        falla("quedó abierta la ventana de reconexión")
+    app.alternar_control()
+    esperar(lambda: app.visores[0].lbl_modo.winfo_ismapped(), 5000, p_cerrar, "modo sólo ver")
+
+
+def p_cerrar():
+    captura("5_solo_ver")
+    v = app.visores[0]
+    v._guardar_captura()
+    v.cerrar()
+    esperar(lambda: app.banner is None and not app.visores, 5000, p_dialogos, "cerrar la sesión")
+
+
+def p_dialogos():
+    if any(isinstance(w, dialogos.VentanaReconexion) and w.winfo_exists() for w in r.winfo_children()):
+        falla("cerrar a propósito no debe reconectar")
+    dialogos.VentanaHistorial(app)
+    despues(800, p_dialogos2)
+
+
+def p_dialogos2():
+    captura("6_historial")
+    for w in r.winfo_children():
+        if isinstance(w, tk.Toplevel):
+            w.destroy()
+    app.abrir_configuracion()
+    despues(800, p_fin)
+
+
+def p_fin():
+    captura("7_configuracion")
+    fin()
+
+
+def fin():
+    app.servicio.detener()
+    app.bandeja.detener()
+    r.destroy()
+
+
+despues(1500, p_puerto)
+app.ejecutar()
+print("ERRORES:", errores if errores else "ninguno")
+sys.exit(1 if errores else 0)
