@@ -9,6 +9,7 @@ import socket
 import threading
 import sys
 import tempfile
+import faulthandler
 import tkinter as tk
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -60,6 +61,9 @@ def consentimiento(app, sesion, cfg, segundos, al_responder):
     app.root.after(1200, aceptar)
     return d
 
+
+# si algo se traba, deja el estado de todos los hilos (en vez de colgarse sin decir nada)
+faulthandler.dump_traceback_later(240, exit=True)
 
 dialogos.consentimiento = consentimiento
 principal.dialogos.consentimiento = consentimiento

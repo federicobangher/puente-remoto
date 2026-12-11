@@ -370,6 +370,23 @@ def prueba_version_24(srv):
     ok(sock_ip.getpeername()[1] == srv.puerto_lan, "conexión por IP sin puerto: averigua en qué puerto escucha")
     sock_ip.close()
 
+    # 3b) corte brusco: el visor SIEMPRE lo toma como corte de red (para reconectar solo),
+    #     aunque lo note primero el hilo que envía las confirmaciones
+    bien = 0
+    for _ in range(6):
+        try:
+            sv = cliente.conectar(f"127.0.0.1:{srv.puerto_lan}", srv.password, cfg_v, conocidos)
+        except P.ErrorProtocolo:
+            continue
+        sv.iniciar()
+        esperar(lambda: sv.cuadros > 0 and srv.sesion is not None, 5)
+        if srv.sesion:
+            srv.sesion.canal.cerrar()
+        esperar(lambda: not sv.activo, 8)
+        bien += 1 if sv.corte_de_red else 0
+        esperar(lambda: srv.sesion is None, 5)
+    ok(bien == 6, f"corte brusco reconocido como corte de red ({bien}/6)")
+
     # 4) rechazo con cierre ordenado: el visor recibe el motivo aunque haya mandado datos de más
     a, b = socket.socketpair()
     ca = P.Canal(a)

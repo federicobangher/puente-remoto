@@ -200,17 +200,16 @@ class Decodificador:
         trozo.load()
         return trozo
 
-    def aplicar(self, datos: bytes) -> bool:
+    def preparar(self, datos: bytes):
+        """Valida y descomprime un cuadro (no toca la imagen: se puede hacer sin
+        bloquear al que dibuja)."""
         if len(datos) < _CAB.size:
             raise ValueError("Cuadro corto")
         ancho, alto, cx, cy, _banderas, n = _CAB.unpack_from(datos, 0)
         if not (0 < ancho <= MAX_LADO and 0 < alto <= MAX_LADO) or n > 10000:
             raise ValueError("Cuadro inválido")
-        self.cursor = None if cx == SIN_CURSOR else (cx / 65534.0, cy / 65534.0)
+        cursor = None if cx == SIN_CURSOR else (cx / 65534.0, cy / 65534.0)
         pos = _CAB.size
-        if self.imagen is None or self.imagen.size != (ancho, alto):
-            self.imagen = Image.new("RGB", (ancho, alto))
-            self.sucio = (0, 0, ancho, alto)
         piezas = []
         for _ in range(n):
             if pos + _RECT.size > len(datos):
@@ -228,9 +227,22 @@ class Decodificador:
         for (x, y, w, h, _), trozo in zip(piezas, imagenes):
             if trozo.size != (w, h):
                 raise ValueError("Imagen inválida")
-            self.imagen.paste(trozo if trozo.mode == "RGB" else trozo.convert("RGB"), (x, y))
+        return (ancho, alto), cursor, [(x, y, w, h, im if im.mode == "RGB" else im.convert("RGB"))
+                                       for (x, y, w, h, _), im in zip(piezas, imagenes)]
+
+    def aplicar_preparado(self, preparado) -> bool:
+        tam, cursor, piezas = preparado
+        self.cursor = cursor
+        if self.imagen is None or self.imagen.size != tam:
+            self.imagen = Image.new("RGB", tam)
+            self.sucio = (0, 0) + tam
+        for x, y, w, h, trozo in piezas:
+            self.imagen.paste(trozo, (x, y))
             self._marcar(x, y, w, h)
-        return n > 0
+        return bool(piezas)
+
+    def aplicar(self, datos: bytes) -> bool:
+        return self.aplicar_preparado(self.preparar(datos))
 
 
 class Adaptador:

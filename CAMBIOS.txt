@@ -15,6 +15,10 @@ Herramienta creada por Federico Bangher
     antes.
   - Modo Automático: prioriza la fluidez (de 10 a 30 imágenes por segundo)
     y después sube la calidad.
+  - Las imágenes se descomprimen sin frenar el dibujo de la anterior.
+  - Corregido: si se cortaba la red, a veces aparecía "Sesión terminada" en
+    lugar de reconectar solo (dos partes del programa notaban el corte a la
+    vez y una borraba el aviso de la otra).
   - Medido con un cambio chico en pantalla (por ejemplo, pasar el mouse por
     un botón): achicar la imagen baja de ~14 ms a ~6 ms y dibujarla de
     ~6 ms a menos de 1 ms.

@@ -54,7 +54,7 @@ jobs:
       - name: Prueba de la interfaz
         env:
           PYSTRAY_BACKEND: xorg
-        run: xvfb-run -a -s "-screen 0 1600x1000x24" python pruebas/prueba_interfaz.py
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" python -u pruebas/prueba_interfaz.py
 
   windows:
     runs-on: windows-latest

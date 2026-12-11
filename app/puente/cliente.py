@@ -189,7 +189,7 @@ class SesionVisor:
                 if masivo:
                     self._cupo_masivo.release()
         except (OSError, P.ErrorProtocolo):
-            self.corte_de_red = self.activo
+            self.corte_de_red = self.corte_de_red or self.activo
             self._terminar("Se perdió la conexión")
 
     def mover(self, nx, ny):
@@ -277,8 +277,9 @@ class SesionVisor:
             while self.activo:
                 tipo, datos = self.canal.recibir()
                 if tipo == P.T_CUADRO:
+                    preparado = self.decod.preparar(datos)      # descomprime sin trabar el dibujo
                     with self.lock_imagen:
-                        self.decod.aplicar(datos)
+                        self.decod.aplicar_preparado(preparado)
                         self.nuevo = True
                     # se confirma al recibirlo (no al dibujarlo): el otro equipo ya
                     # prepara el siguiente mientras acá se dibuja el último
@@ -308,11 +309,11 @@ class SesionVisor:
                     self._terminar(motivo or "El otro equipo cerró la sesión", avisar=False)
                     return
         except socket.timeout:
-            self.corte_de_red = self.activo
+            self.corte_de_red = self.corte_de_red or self.activo
             self._terminar("El otro equipo dejó de responder", avisar=False)
         except (OSError, P.ErrorProtocolo, ValueError, struct.error) as e:
             log.info("Recepción terminada: %s", e)
-            self.corte_de_red = self.activo
+            self.corte_de_red = self.corte_de_red or self.activo
             self._terminar("Se perdió la conexión" if self.activo else self.motivo_fin, avisar=False)
         except Exception:
             log.exception("Error inesperado en el visor")

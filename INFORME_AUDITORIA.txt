@@ -120,7 +120,7 @@ U4 Capturas de pantalla.  U5 Instalación y desinstalación silenciosas.
 
 5. VERIFICACIÓN
 ---------------
-  pruebas/prueba_integral.py   94 verificaciones (cifrado, alteración,
+  pruebas/prueba_integral.py   95 verificaciones (cifrado, alteración,
                                repetición, SPAKE2, huellas, permisos,
                                archivos, política, auditoría, bloqueo,
                                servidor con TLS, robo de ID, etc.)
