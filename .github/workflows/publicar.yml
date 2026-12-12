@@ -176,6 +176,12 @@ jobs:
           if (-not (Get-ScheduledTask -TaskName 'Puente Remoto - Servidor intermediario' -ErrorAction SilentlyContinue)) { throw 'Falta la tarea de arranque' }
           if (-not (Get-NetTCPConnection -LocalPort 17085 -State Listen -ErrorAction SilentlyContinue)) { throw 'El servidor no escucha' }
           if (-not (Get-NetTCPConnection -LocalPort 17086 -State Listen -ErrorAction SilentlyContinue)) { throw 'El WebSocket para Cloudflare no escucha' }
+          $duenos = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User })
+          Write-Host "El servidor corre como: $($duenos -join ', ')"
+          if (-not ($duenos -contains 'LOCAL SERVICE') -or ($duenos -contains 'SYSTEM')) { throw 'El servidor no corre con la cuenta limitada Servicio local' }
+          $filtro = Get-NetFirewallRule -DisplayName 'Puente Remoto - Servidor intermediario (TCP)' | Get-NetFirewallAddressFilter
+          if (@($filtro.RemoteAddress) -notcontains 'LocalSubnet') { throw "El firewall no está limitado a la red local: $($filtro.RemoteAddress)" }
+          Write-Host 'Servidor con cuenta limitada y firewall sólo red local: OK'
           python -c "import socket,base64,os,hashlib; s=socket.create_connection(('127.0.0.1',17086),10); k=base64.b64encode(os.urandom(16)); s.sendall(b'GET /puente HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: '+k+b'\r\n\r\n'); r=s.recv(4096); a=base64.b64encode(hashlib.sha1(k+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest()); assert b' 101 ' in r and a in r, r; print('WebSocket para Cloudflare OK')"
           if ($LASTEXITCODE -ne 0) { throw 'El WebSocket para Cloudflare no respondió' }
           python -c "import ssl,socket,hashlib,json,sys; sys.path.insert(0,'servidor_relay'); import relay; c=ssl.create_default_context(); c.check_hostname=False; c.verify_mode=ssl.CERT_NONE; s=c.wrap_socket(socket.create_connection(('127.0.0.1',17085),10)); h=hashlib.sha256(s.getpeercert(True)).hexdigest(); e=relay.huella_certificado(r'C:\ProgramData\PuenteRemotoServidor\cert.pem'); hola=json.loads(s.makefile('rb').readline()); assert h==e and hola.get('app')=='PuenteRemoto', (h,e,hola); print('TLS y saludo correctos, huella', h)"

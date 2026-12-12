@@ -64,7 +64,9 @@ def _b64(texto) -> bytes:
 class Relay:
     def __init__(self, clave: str, archivo_ids: str, verificar_firmas=True,
                  max_conexiones=1000, max_por_ip=40, intentos_por_minuto=60,
-                 inactividad_tunel=180):
+                 inactividad_tunel=180, max_ids_nuevos_por_ip=20, max_ids_total=200000,
+                 max_registrados_por_ip=50, max_tuneles=300, max_tuneles_por_id=5,
+                 max_tunel_bytes=64 * 1024 ** 3, max_tunel_segundos=24 * 3600):
         self.clave = clave.encode("utf-8") if clave else b""
         self.archivo_ids = archivo_ids
         self.verificar_firmas = verificar_firmas
@@ -72,6 +74,18 @@ class Relay:
         self.max_por_ip = max_por_ip
         self.intentos_por_minuto = intentos_por_minuto
         self.inactividad_tunel = inactividad_tunel
+        # Límites contra el abuso de la entrada pública (por Cloudflare no se pide clave)
+        self.max_ids_nuevos_por_ip = max_ids_nuevos_por_ip      # IDs nuevos por IP cada 24 h
+        self.max_ids_total = max_ids_total
+        self.max_registrados_por_ip = max_registrados_por_ip    # equipos en línea a la vez por IP
+        self.max_tuneles = max_tuneles
+        self.max_tuneles_por_id = max_tuneles_por_id
+        self.max_tunel_bytes = max_tunel_bytes
+        self.max_tunel_segundos = max_tunel_segundos
+        self.ids_nuevos = {}          # ip -> [momentos de alta de IDs nuevos]
+        self.registrados_ip = {}      # ip -> equipos en línea
+        self.tuneles_activos = 0
+        self.tuneles_id = {}          # id -> túneles abiertos (y pedidos en curso)
         self.conexiones = 0
         self.por_ip = {}
         self.intentos = {}
@@ -214,15 +228,29 @@ class Relay:
             await self._enviar(writer, {"ok": False, "motivo": "Ese ID ya pertenece a otro equipo en este servidor"})
             return
         if not guardada:
+            ahora = time.time()
+            altas = [t for t in self.ids_nuevos.get(ip, []) if ahora - t < 86400]
+            if len(altas) >= self.max_ids_nuevos_por_ip or len(self.ids) >= self.max_ids_total:
+                log.warning("Demasiados equipos nuevos desde %s", ip)
+                await self._enviar(writer, {"ok": False, "motivo": "Demasiados equipos nuevos desde esta conexión; probá mañana"})
+                return
+            altas.append(ahora)
+            self.ids_nuevos[ip] = altas
+            if len(self.ids_nuevos) > 10000:
+                self.ids_nuevos = {k: v for k, v in self.ids_nuevos.items() if ahora - v[-1] < 86400}
             self.ids[id_eq] = pub_b64
             self._guardar_ids()
         anterior = self.anfitriones.get(id_eq)
+        if not anterior and self.registrados_ip.get(ip, 0) >= self.max_registrados_por_ip:
+            await self._enviar(writer, {"ok": False, "motivo": "Demasiados equipos en línea desde esta conexión"})
+            return
         if anterior:
             self._cerrar(anterior)
         self.anfitriones[id_eq] = writer
-        await self._enviar(writer, {"ok": True})
-        log.info("Equipo %s en línea (%s)", id_eq, ip)
+        self.registrados_ip[ip] = self.registrados_ip.get(ip, 0) + 1
         try:
+            await self._enviar(writer, {"ok": True})
+            log.info("Equipo %s en línea (%s)", id_eq, ip)
             while True:
                 m = await self._leer(reader, espera=90)
                 if m.get("op") == "ping":
@@ -233,7 +261,15 @@ class Relay:
         finally:
             if self.anfitriones.get(id_eq) is writer:
                 del self.anfitriones[id_eq]
+            self._baja_registro(ip)
             log.info("Equipo %s fuera de línea", id_eq)
+
+    def _baja_registro(self, ip):
+        n = self.registrados_ip.get(ip, 0) - 1
+        if n > 0:
+            self.registrados_ip[ip] = n
+        else:
+            self.registrados_ip.pop(ip, None)
 
     async def _conectar(self, msg, reader, writer, ip):
         id_eq = str(msg.get("id", "")).replace(" ", "")
@@ -242,9 +278,23 @@ class Relay:
             await self._enviar(writer, {"ok": False, "motivo": "Ese equipo no está conectado al servidor"})
             return
         self._limpiar_pendientes()
-        if len(self.pendientes) > 500:
-            await self._enviar(writer, {"ok": False, "motivo": "Servidor ocupado"})
+        if len(self.pendientes) > 500 or self.tuneles_activos >= self.max_tuneles:
+            await self._enviar(writer, {"ok": False, "motivo": "Servidor ocupado; probá en un rato"})
             return
+        if self.tuneles_id.get(id_eq, 0) >= self.max_tuneles_por_id:
+            await self._enviar(writer, {"ok": False, "motivo": "Ese equipo ya tiene demasiadas conexiones abiertas"})
+            return
+        self.tuneles_id[id_eq] = self.tuneles_id.get(id_eq, 0) + 1
+        try:
+            await self._conectar_seguro(id_eq, destino, reader, writer, ip)
+        finally:
+            n = self.tuneles_id.get(id_eq, 1) - 1
+            if n > 0:
+                self.tuneles_id[id_eq] = n
+            else:
+                self.tuneles_id.pop(id_eq, None)
+
+    async def _conectar_seguro(self, id_eq, destino, reader, writer, ip):
         token = secrets.token_hex(24)
         futuro = asyncio.get_running_loop().create_future()
         self.pendientes[token] = (futuro, time.monotonic() + 15, id_eq)
@@ -257,15 +307,17 @@ class Relay:
         finally:
             self.pendientes.pop(token, None)
         self.tuneles += 1
+        self.tuneles_activos += 1
         inicio = time.monotonic()
         log.info("Túnel %s -> %s abierto", ip, id_eq)
         try:
             await self._enviar(w2, {"ok": True})
             await self._enviar(writer, {"ok": True})
-            ultima = [time.monotonic()]
+            ultima = [time.monotonic(), 0]        # último movimiento, bytes pasados
             await asyncio.gather(self._tubo(reader, w2, ultima), self._tubo(r2, writer, ultima),
-                                 self._vigilar(ultima, writer, w2))
+                                 self._vigilar(ultima, writer, w2, inicio))
         finally:
+            self.tuneles_activos -= 1
             self._cerrar(w2)
             if not fin_tunel.done():
                 fin_tunel.set_result(None)
@@ -279,11 +331,19 @@ class Relay:
         entrada[0].set_result((reader, writer, fin_tunel))
         return fin_tunel
 
-    async def _vigilar(self, ultima, w1, w2):
+    async def _vigilar(self, ultima, w1, w2, inicio=None):
+        inicio = time.monotonic() if inicio is None else inicio
         while not (w1.is_closing() and w2.is_closing()):
             await asyncio.sleep(1)                 # así un túnel cerrado se libera enseguida
+            motivo = None
             if time.monotonic() - ultima[0] > self.inactividad_tunel:
-                log.info("Túnel cerrado por inactividad")
+                motivo = "inactividad"
+            elif ultima[1] > self.max_tunel_bytes:
+                motivo = "tope de tráfico (%d MB)" % (ultima[1] // 1048576)
+            elif time.monotonic() - inicio > self.max_tunel_segundos:
+                motivo = "tope de duración"
+            if motivo:
+                log.info("Túnel cerrado por %s", motivo)
                 self._cerrar(w1)
                 self._cerrar(w2)
                 return
@@ -297,6 +357,7 @@ class Relay:
                 if not datos:
                     break
                 ultima[0] = time.monotonic()
+                ultima[1] += len(datos)
                 writer.write(datos)
                 await asyncio.wait_for(writer.drain(), 60)
         except (ConnectionError, OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
@@ -506,7 +567,9 @@ class PuertaWS:
 
 
 async def principal(args):
-    relay = Relay(args.clave, args.archivo_ids, verificar_firmas=not args.sin_firmas)
+    relay = Relay(args.clave, args.archivo_ids, verificar_firmas=not args.sin_firmas,
+                  max_ids_nuevos_por_ip=args.max_ids_nuevos_por_ip, max_tuneles_por_id=args.max_tuneles_por_id,
+                  max_tunel_bytes=args.max_tunel_mb * 1048576, max_tunel_segundos=args.max_tunel_minutos * 60)
     contexto = None
     if args.cert:
         contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -602,6 +665,10 @@ def main():
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--puerto", type=int, default=7075)
     p.add_argument("--clave", default=os.environ.get("PUENTE_CLAVE", ""))
+    p.add_argument("--max-ids-nuevos-por-ip", type=int, default=20, help="IDs nuevos por IP cada 24 h")
+    p.add_argument("--max-tuneles-por-id", type=int, default=5, help="Conexiones simultáneas a un mismo equipo")
+    p.add_argument("--max-tunel-mb", type=int, default=64 * 1024, help="Tráfico máximo de una conexión (MB)")
+    p.add_argument("--max-tunel-minutos", type=int, default=24 * 60, help="Duración máxima de una conexión")
     p.add_argument("--cert", default=os.environ.get("PUENTE_CERT", ""), help="Certificado TLS (PEM)")
     p.add_argument("--clave-tls", default=os.environ.get("PUENTE_CLAVE_TLS", ""), help="Clave privada TLS (PEM)")
     p.add_argument("--sin-firmas", action="store_true",

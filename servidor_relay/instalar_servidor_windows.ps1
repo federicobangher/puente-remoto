@@ -1,6 +1,6 @@
 ﻿# Instala el servidor intermediario de Puente Remoto en Windows (por ejemplo,
 # en la PC que hace de servidor de la casa, junto con Vigía).
-#   - Arranca solo con Windows (tarea programada como SYSTEM), aunque nadie
+#   - Arranca solo con Windows (tarea programada con la cuenta limitada Servicio local), aunque nadie
 #     inicie sesión, y se reinicia solo si falla.
 #   - Abre el puerto TCP en el firewall de Windows.
 #   - Opcional: avisa la IP pública a DuckDNS (nombre fijo en internet).
@@ -112,9 +112,17 @@ Bien "Python $($python.Version) en $($python.Ruta)"
 # ---------------------------------------------------------------- archivos
 Paso "Instalando en $Dir..."
 Callado schtasks.exe /End /TN $Tarea | Out-Null
-New-Item -ItemType Directory -Force -Path $Dir, "$Dir\registros" | Out-Null
-# Sólo SYSTEM y Administradores (acá están la clave y el certificado)
-Mostrando icacls.exe $Dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+New-Item -ItemType Directory -Force -Path $Dir, "$Dir\registros", "$Dir\datos" | Out-Null
+# Acá están la clave y el certificado: control total sólo SYSTEM y Administradores. El servidor corre
+# con la cuenta limitada «Servicio local» (S-1-5-19): puede LEER sus archivos y escribir sólo en
+# registros\ y datos\. Si alguna vez se encontrara una falla en el servidor, desde internet no se
+# podría tomar el control de esta PC.
+Mostrando icacls.exe $Dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' | Out-Null
+Mostrando icacls.exe "$Dir\registros" /grant:r '*S-1-5-19:(OI)(CI)M' | Out-Null
+Mostrando icacls.exe "$Dir\datos" /grant:r '*S-1-5-19:(OI)(CI)M' | Out-Null
+if ((Test-Path "$Dir\ids_registrados.json") -and -not (Test-Path "$Dir\datos\ids_registrados.json")) {
+    Move-Item "$Dir\ids_registrados.json" "$Dir\datos\ids_registrados.json"    # de versiones anteriores
+}
 Copy-Item (Join-Path $Origen 'relay.py') "$Dir\relay.py" -Force
 Copy-Item (Join-Path $Origen 'requirements.txt') "$Dir\requirements.txt" -Force
 
@@ -152,7 +160,7 @@ $conf.cert = "$Dir\cert.pem"
 $conf.clave_tls = "$Dir\clave_tls.pem"
 $conf.puerto = $Puerto
 $conf.puerto_ws = $PuertoWS      # sólo en 127.0.0.1: lo usa cloudflared (Cloudflare Tunnel)
-$conf.archivo_ids = "$Dir\ids_registrados.json"
+$conf.archivo_ids = "$Dir\datos\ids_registrados.json"
 $conf.registro = "$Dir\registros\relay.log"
 if ($DuckDNSDominio) { $conf.duckdns_dominio = $DuckDNSDominio }
 if ($DuckDNSToken) { $conf.duckdns_token = $DuckDNSToken }
@@ -162,17 +170,20 @@ if ($LASTEXITCODE -ne 0 -or $huella -notmatch '^[0-9a-f]{64}$') { Fallar 'No se 
 Bien 'Clave y certificado TLS listos'
 
 # ---------------------------------------------------------------- firewall
-Paso "Abriendo el puerto TCP $Puerto en el firewall de Windows..."
+Paso "Abriendo el puerto TCP $Puerto en el firewall de Windows (sólo para la red local)..."
 Get-NetFirewallRule -DisplayName $Regla -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName $Regla -Direction Inbound -Protocol TCP -LocalPort $Puerto -Action Allow -Profile Any | Out-Null
-Bien 'Firewall listo'
+# Sólo equipos de la red local. Desde internet se entra por Cloudflare Tunnel (puerto $PuertoWS en
+# 127.0.0.1), que no necesita ninguna regla porque la conexión sale desde esta PC.
+New-NetFirewallRule -DisplayName $Regla -Direction Inbound -Protocol TCP -LocalPort $Puerto -Action Allow -Profile Any `
+    -RemoteAddress LocalSubnet | Out-Null
+Bien 'Firewall listo (sólo red local)'
 
 # ---------------------------------------------------------------- arranque con Windows
 Paso 'Configurando el arranque automático...'
 $pyw = "$venv\Scripts\pythonw.exe"
 $accion = New-ScheduledTaskAction -Execute $pyw -Argument "`"$Dir\relay.py`" --config `"$confRuta`"" -WorkingDirectory $Dir
 $disparador = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount -RunLevel Limited
 $ajustes = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $Tarea -Action $accion -Trigger $disparador -Principal $principal -Settings $ajustes `

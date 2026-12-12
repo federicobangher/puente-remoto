@@ -534,6 +534,72 @@ def _estres_bidireccional(url, total=16 * 1024 * 1024):
     return resultado.get("anfitrion") == esperado_a and resultado.get("visor") == esperado_b
 
 
+def prueba_limites_relay():
+    print("O) Límites contra el abuso del servidor público")
+    import secrets
+    from puente import red
+    from puente.servidores import ServidorRelay
+    ids = os.path.join(TMP, "ids_lim.json")
+    proc = subprocess.Popen([sys.executable, RELAY, "--puerto", "17090", "--host", "127.0.0.1", "--archivo-ids", ids,
+                             "--max-ids-nuevos-por-ip", "2", "--max-tuneles-por-id", "1", "--max-tunel-mb", "1"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    srv = ServidorRelay("127.0.0.1", 17090, False, "", "", "límites")
+    clientes = []
+    try:
+        time.sleep(1.2)
+
+        def equipo(al_conectar=lambda s, o: s.close()):
+            est = []
+            cfg = {"id": "7" + "".join(secrets.choice("0123456789") for _ in range(8))}
+            c = red.ClienteRelay(srv, cfg, Identidad(tempfile.mkdtemp(dir=TMP)), al_conectar,
+                                 lambda e, d: est.append((e, d)))
+            c.start()
+            clientes.append(c)
+            return c, cfg, est
+        recibido = {"n": 0}
+
+        def retener(sock, origen):
+            sock.settimeout(10)
+            try:
+                while True:
+                    x = sock.recv(65536)
+                    if not x:
+                        break
+                    recibido["n"] += len(x)
+            except OSError:
+                pass
+            sock.close()
+        a, cfg_a, est_a = equipo(retener)
+        b, cfg_b, est_b = equipo()
+        ok(esperar(lambda: any(e == "conectado" for e, _ in est_a) and any(e == "conectado" for e, _ in est_b), 10),
+           "dos equipos nuevos desde la misma IP se registran")
+        c, cfg_c, est_c = equipo()
+        ok(esperar(lambda: any("Demasiados equipos nuevos" in str(d) for _, d in est_c), 10),
+           f"el tercero se rechaza (tope de equipos nuevos por IP): {est_c[-1:] }")
+        s1 = red.conectar_por_relay([srv], cfg_a["id"])
+        try:
+            red.conectar_por_relay([srv], cfg_a["id"])
+            ok(False, "segunda conexión simultánea")
+        except P.ErrorProtocolo as e:
+            ok("demasiadas conexiones" in str(e), f"tope de conexiones simultáneas a un equipo: {e}")
+        s1.settimeout(5)
+        cortado = False
+        try:
+            for _ in range(60):
+                s1.sendall(b"x" * 65536)
+                time.sleep(0.05)
+        except OSError:
+            cortado = True
+        ok(esperar(lambda: cortado or recibido["n"] < 4 * 1048576, 1) and recibido["n"] < 3 * 1048576,
+           f"una conexión que pasa el tope de tráfico se corta ({recibido['n'] // 1024} KB pasados de 3840)")
+        s1.close()
+    finally:
+        for c in clientes:
+            c.detener()
+        proc.terminate()
+        proc.communicate(timeout=5)
+
+
 def prueba_cloudflare(cfg_a, srv):
     print("N) Servidor detrás de Cloudflare Tunnel (wss://, sin abrir puertos en el módem)")
     import ssl
@@ -1239,6 +1305,7 @@ def main():
         print("     relay:", " | ".join(salida.strip().splitlines()[-3:]))
 
     prueba_cloudflare(cfg_a, srv)
+    prueba_limites_relay()
     prueba_version_24(srv)
     prueba_version_26()
     prueba_renovacion()
