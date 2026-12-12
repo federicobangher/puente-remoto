@@ -18,7 +18,8 @@ Herramienta creada por Federico Bangher
   - Instalador del servidor para Windows (servidor_relay): avisa si no se
     descomprimió, descarta el Python "sin GIL" y deja el servidor listo para
     Cloudflare Tunnel.
-  - 132 pruebas automáticas (antes 115).
+  - 133 pruebas automáticas (antes 115) y una prueba real contra el servidor
+    desde afuera (GitHub).
 
 2.6.1  (diciembre 2026) - La contraseña temporal cambia sola todos los días
   - La contraseña temporal (la que da el programa) se cambia sola todos los
