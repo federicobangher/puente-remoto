@@ -25,7 +25,11 @@ os.environ["PUENTE_POLITICA"] = os.path.join(AQUI, "no_existe.json")
 import mss  # noqa: E402
 from PIL import Image  # noqa: E402
 
+from puente import config as _config  # noqa: E402
 from puente.ui import dialogos, principal  # noqa: E402
+
+# puerto fijo fuera de los que Linux asigna solo a las conexiones salientes (32768-60999)
+_config.VALORES["puerto"] = 17600
 
 SALIDA = os.environ.get("CAPTURAS", os.path.join(tempfile.gettempdir(), "capturas_puente"))
 os.makedirs(SALIDA, exist_ok=True)
@@ -70,9 +74,9 @@ dialogos.consentimiento = consentimiento
 principal.dialogos.consentimiento = consentimiento
 principal.puede_elevar = lambda: True          # simula Windows sin permisos de administrador
 
-# Ocupamos los puertos 47070-47079 para probar el aviso y "Reintentar"
+# Ocupamos los puertos 17600-17609 para probar el aviso y "Reintentar"
 ocupantes = []
-for _p in range(47070, 47080):
+for _p in range(17600, 17610):
     _o = socket.socket()
     _o.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     _o.bind(("0.0.0.0", _p))
