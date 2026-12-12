@@ -72,7 +72,7 @@ jobs:
         shell: powershell
         run: |
           $mal = 0
-          foreach ($f in @(Get-ChildItem -Path instalador, herramientas -Filter *.ps1 -Recurse)) {
+          foreach ($f in @(Get-ChildItem -Path instalador, herramientas, servidor_relay -Filter *.ps1 -Recurse)) {
             $tokens = $null; $errores = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errores)
             foreach ($e in @($errores)) { Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"; $mal++ }
@@ -166,6 +166,20 @@ jobs:
           if (Get-ScheduledTask -TaskName 'Puente Remoto' -ErrorAction SilentlyContinue) { throw 'La desinstalación dejó la tarea' }
           if (Test-Path "$dest\app") { throw 'La desinstalación dejó archivos' }
           Write-Host 'Desinstalado sin dejar restos.'
+
+      # El servidor intermediario para Windows: instalación real, conexión TLS y desinstalación
+      - name: Servidor intermediario en Windows (instalación real)
+        shell: powershell
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File servidor_relay\instalar_servidor_windows.ps1 -Silencioso -Puerto 17085 -Clave PruebaCI2026
+          if ($LASTEXITCODE -ne 0) { throw "El instalador del servidor terminó con código $LASTEXITCODE" }
+          if (-not (Get-ScheduledTask -TaskName 'Puente Remoto - Servidor intermediario' -ErrorAction SilentlyContinue)) { throw 'Falta la tarea de arranque' }
+          if (-not (Get-NetTCPConnection -LocalPort 17085 -State Listen -ErrorAction SilentlyContinue)) { throw 'El servidor no escucha' }
+          python -c "import ssl,socket,hashlib,json,sys; sys.path.insert(0,'servidor_relay'); import relay; c=ssl.create_default_context(); c.check_hostname=False; c.verify_mode=ssl.CERT_NONE; s=c.wrap_socket(socket.create_connection(('127.0.0.1',17085),10)); h=hashlib.sha256(s.getpeercert(True)).hexdigest(); e=relay.huella_certificado(r'C:\ProgramData\PuenteRemotoServidor\cert.pem'); hola=json.loads(s.makefile('rb').readline()); assert h==e and hola.get('app')=='PuenteRemoto', (h,e,hola); print('TLS y saludo correctos, huella', h)"
+          if ($LASTEXITCODE -ne 0) { Get-Content C:\ProgramData\PuenteRemotoServidor\registros\relay.log -Tail 30; throw 'El servidor no respondió bien' }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File servidor_relay\instalar_servidor_windows.ps1 -Silencioso -Desinstalar
+          if (Get-ScheduledTask -TaskName 'Puente Remoto - Servidor intermediario' -ErrorAction SilentlyContinue) { throw 'La desinstalación dejó la tarea' }
+          Write-Host 'Servidor intermediario: instalado, probado y desinstalado.'
 
       - name: Versión portable (PuenteRemoto.exe)
         shell: pwsh
