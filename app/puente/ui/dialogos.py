@@ -352,7 +352,7 @@ class VentanaConfiguracion(tk.Toplevel):
         self._entrada_libre(r, "Clave del servidor", self.v_rclave, show="•",
                             bloqueada=cfg.bloqueado("relay_clave"))
         self._check(r, "relay_tls", "Usar TLS con el servidor (recomendado)")
-        self._texto(r, "relay_huella_tls", "Huella TLS del servidor (SHA-256, la muestra instalar_relay.sh)")
+        self._texto(r, "relay_huella_tls", "Huella TLS del servidor (SHA-256, la muestra el instalador del servidor)")
 
         abajo = ttk.Frame(self)
         abajo.pack(fill="x", padx=12, pady=(0, 12))
