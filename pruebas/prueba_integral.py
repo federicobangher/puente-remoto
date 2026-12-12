@@ -505,12 +505,12 @@ def prueba_cloudflare(cfg_a, srv):
         w.close()
         cfg_a["relay_automatico"] = True
         cfg_a["relay_host"] = url
-        cfg_a.fijar_relay_clave("secreto")
+        cfg_a.fijar_relay_clave("")
         srv.reiniciar_red()
         ok(esperar(lambda: srv.estado_relay[0] == "conectado", 10),
            f"el equipo se registra a través de Cloudflare ({srv.estado_relay})")
         cv = nueva_cfg("visor_cf", relay_host=url)
-        cv.fijar_relay_clave("secreto")
+        cv.fijar_relay_clave("")                  # la entrada por Cloudflare es pública: no hace falta clave
         conocidos = EquiposConocidos(os.path.join(TMP, "cf.json"))
         try:
             cliente.conectar(cfg_a["id"], "mala-cla9", cv, conocidos)
@@ -525,6 +525,12 @@ def prueba_cloudflare(cfg_a, srv):
                                                 f"{s.canal.bytes_rx // 1024} KB)")
         s.cerrar()
         ok(esperar(lambda: srv.sesion is None, 8), "la sesión se cierra en orden también por el túnel")
+        directo = nueva_cfg("visor_cf_directo", relay_host="127.0.0.1", relay_puerto=17088, relay_tls=False)
+        try:
+            cliente.conectar(cfg_a["id"], "x", directo, conocidos)
+            ok(False, "entrada directa sin clave")
+        except P.ErrorProtocolo as e:
+            ok("Clave del servidor" in str(e), "la entrada directa (red local) sigue pidiendo la clave secreta")
         # errores claros
         malo = nueva_cfg("visor_cf_malo", relay_host="wss://localhost:17087/otra")
         malo.fijar_relay_clave("secreto")

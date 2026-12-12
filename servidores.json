@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "servidores": [
+    {
+      "nombre": "Servidor de Puente Remoto",
+      "url": "wss://remoto.elclubdefacu.com.ar/puente"
+    }
+  ]
+}

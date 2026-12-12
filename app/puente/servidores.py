@@ -27,7 +27,7 @@ REPO = "federicobangher/puente-remoto"
 URL_LISTA = f"https://raw.githubusercontent.com/{REPO}/main/servidores.json"
 MAX_SERVIDORES = 4
 
-# Respaldo dentro del programa por si nunca se pudo leer la lista (se completa al publicar)
+# Respaldo dentro del programa por si nunca se pudo leer la lista (se completa al final del archivo)
 EMBEBIDOS = []
 
 _HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
@@ -145,4 +145,10 @@ def servidores(cfg):
                               cfg["relay_huella_tls"], cfg.relay_clave(), "servidor propio")]
     if not cfg["relay_automatico"]:
         return []
+    if os.environ.get("PUENTE_SIN_LISTA_SERVIDORES"):      # pruebas sin internet
+        return lista_guardada()
     return lista_guardada() or list(EMBEBIDOS)
+
+
+# Servidor de Puente Remoto (Cloudflare Tunnel; entrada pública, todo va cifrado de punta a punta)
+EMBEBIDOS = [s for s in (desde_url("wss://remoto.elclubdefacu.com.ar/puente", "", "Servidor de Puente Remoto"),) if s]

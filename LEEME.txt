@@ -100,18 +100,19 @@ ACTUALIZAR Y DESINSTALAR
   "Puente Remoto" (o arrastrarlo desde la flechita hasta la barra).
 
 
-3. POR INTERNET (servidor intermediario propio)
------------------------------------------------
-  En la misma red no hace falta nada. Entre redes distintas se usa tu
-  propio servidor (por ejemplo tu Raspberry Pi):
-    1) Copiá la carpeta servidor_relay a la Pi y ejecutá:
-           bash instalar_relay.sh
-       Te muestra la CLAVE y la HUELLA TLS.
-    2) En el router redirigí el puerto TCP 7075 a la Pi.
-    3) En cada PC: Configuración > Red e internet: dirección pública (o
-       dominio, por ejemplo DuckDNS), puerto 7075, clave, "Usar TLS" y la
-       huella TLS.
-  El servidor no puede ver nada del contenido: va cifrado de punta a punta.
+3. POR INTERNET
+---------------
+  No hace falta configurar nada: con el ID y la contraseña te conectás
+  desde cualquier lugar, como con AnyDesk. El programa usa el servidor de
+  Puente Remoto (va por Cloudflare Tunnel, sin abrir puertos en ningún
+  módem). El servidor no puede ver nada: todo va cifrado de punta a punta.
+
+  Opcional, servidor propio: Configuración > Red e internet > dirección
+  (IP, dominio o wss://...), puerto, clave y huella TLS. La carpeta
+  servidor_relay trae el instalador para Windows
+  (INSTALAR_SERVIDOR_WINDOWS.bat) y para Linux/Raspberry Pi
+  (instalar_relay.sh). Para desactivar la conexión por internet, destildá
+  "Usar los servidores de Puente Remoto".
 
 
 4. ACCESO DESATENDIDO (tus propias PCs)

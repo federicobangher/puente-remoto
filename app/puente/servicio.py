@@ -209,7 +209,7 @@ class Servicio:
             self.ui.estado_red_cambiado()
 
     def _estado_relay(self, srv, estado, detalle):
-        self._estados_relay[srv.host] = (estado, detalle)
+        self._estados_relay[(srv.host, srv.puerto, srv.ruta)] = (estado, detalle)
         estados = [e for e, _ in self._estados_relay.values()]
         n = len(self.relays) or 1
         conectados = estados.count("conectado")

@@ -346,7 +346,7 @@ class VentanaConfiguracion(tk.Toplevel):
         self._check(r, "relay_automatico", "Usar los servidores de Puente Remoto (automático)")
         ttk.Label(r, text="Servidor propio (opcional; si lo completás, se usa éste en lugar de los automáticos):",
                   style="Tenue.TLabel").pack(anchor="w", pady=(10, 0))
-        self._texto(r, "relay_host", "Dirección (IP pública o dominio; vacío = automático)")
+        self._texto(r, "relay_host", "Dirección (IP, dominio o wss://...; vacío = automático)")
         self._texto(r, "relay_puerto", "Puerto", ancho=10)
         self.v_rclave = tk.StringVar(value=cfg.relay_clave())
         self._entrada_libre(r, "Clave del servidor", self.v_rclave, show="•",

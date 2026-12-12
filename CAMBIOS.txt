@@ -1,6 +1,25 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.7.0  (diciembre 2026) - Por internet sólo con el ID, como AnyDesk
+  - Ya no hace falta configurar nada para conectarse entre casas distintas:
+    el programa usa solo el servidor de Puente Remoto y basta con el ID y la
+    contraseña. En la ventana principal dice "Internet: listo, te pueden
+    encontrar por tu ID".
+  - El servidor funciona a través de Cloudflare Tunnel: no hace falta abrir
+    puertos en el módem (sirve aunque el proveedor no deje tocarlo o use
+    CGNAT). Va por una conexión segura (wss://) y, como siempre, la sesión
+    va cifrada de punta a punta: ni el servidor ni Cloudflare ven nada.
+  - La lista de servidores se lee de GitHub, así se puede cambiar o sumar un
+    servidor de respaldo sin sacar otra versión.
+  - Se puede seguir usando un servidor propio (Configuración > Red e
+    internet), ahora también con dirección wss://, o desactivar la conexión
+    por internet.
+  - Instalador del servidor para Windows (servidor_relay): avisa si no se
+    descomprimió, descarta el Python "sin GIL" y deja el servidor listo para
+    Cloudflare Tunnel.
+  - 132 pruebas automáticas (antes 115).
+
 2.6.1  (diciembre 2026) - La contraseña temporal cambia sola todos los días
   - La contraseña temporal (la que da el programa) se cambia sola todos los
     días a las 00:00. Si a esa hora hay una sesión (o una que se cortó y puede

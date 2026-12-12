@@ -99,12 +99,13 @@ class Relay:
             log.warning("No se pudo guardar %s: %s", self.archivo_ids, e)
 
     # -------------------------------------------------------- utilidades
-    def _auth_ok(self, reto: bytes, recibido) -> bool:
-        if not self.clave:
+    def _auth_ok(self, reto: bytes, recibido, clave=None) -> bool:
+        clave = self.clave if clave is None else clave
+        if not clave:
             return True
         if not isinstance(recibido, str):
             return False
-        esperado = base64.b64encode(hmac.new(self.clave, b"PR2-relay" + reto,
+        esperado = base64.b64encode(hmac.new(clave, b"PR2-relay" + reto,
                                              hashlib.sha256).digest()).decode()
         return hmac.compare_digest(esperado, recibido)
 
@@ -145,7 +146,8 @@ class Relay:
                 futuro.cancel()
 
     # -------------------------------------------------------- conexiones
-    async def atender(self, reader, writer):
+    async def atender(self, reader, writer, clave=None):
+        """clave=None usa la clave general; b"" deja entrar sin clave (entrada pública)."""
         pico = writer.get_extra_info("peername") or ("?",)
         ip = pico[0]
         if self.conexiones >= self.max_conexiones or self.por_ip.get(ip, 0) >= self.max_por_ip:
@@ -166,7 +168,7 @@ class Relay:
             if self._demasiados_intentos(ip):
                 await self._enviar(writer, {"ok": False, "motivo": "Demasiados intentos; esperá un minuto"})
                 return
-            if not self._auth_ok(reto, msg.get("auth")):
+            if not self._auth_ok(reto, msg.get("auth"), clave):
                 log.warning("Clave del servidor incorrecta desde %s", ip)
                 await asyncio.sleep(1)
                 await self._enviar(writer, {"ok": False, "motivo": "Clave del servidor incorrecta"})
@@ -420,8 +422,9 @@ class PuertaWS:
     """Recibe las conexiones que trae cloudflared (Cloudflare Tunnel) como WebSocket
     en un puerto local y las entrega al relay como si fueran conexiones TCP."""
 
-    def __init__(self, relay, ruta="/puente", confiar_en_cabeceras=True):
+    def __init__(self, relay, ruta="/puente", confiar_en_cabeceras=True, clave=b""):
         self.relay = relay
+        self.clave = clave            # b"": la entrada por Cloudflare es pública (todo va cifrado de punta a punta)
         self.ruta = ruta
         self.confiar = confiar_en_cabeceras
 
@@ -463,7 +466,7 @@ class PuertaWS:
         escritor = EscritorWS(writer, ip)
         bomba = asyncio.ensure_future(self._bombear(reader, writer, lector))
         try:
-            await self.relay.atender(lector, escritor)
+            await self.relay.atender(lector, escritor, self.clave)
         finally:
             bomba.cancel()
             escritor.close()
@@ -519,9 +522,10 @@ async def principal(args):
     tareas = []
     servidor_ws = None
     if getattr(args, "puerto_ws", 0):
-        puerta = PuertaWS(relay, args.ruta_ws)
+        puerta = PuertaWS(relay, args.ruta_ws, clave=(args.clave_ws or "").encode("utf-8"))
         servidor_ws = await asyncio.start_server(puerta.atender, args.host_ws, args.puerto_ws, limit=16384)
-        log.info("WebSocket para Cloudflare Tunnel en http://%s:%s%s", args.host_ws, args.puerto_ws, args.ruta_ws)
+        log.info("WebSocket para Cloudflare Tunnel en http://%s:%s%s (entrada %s)", args.host_ws, args.puerto_ws,
+                 args.ruta_ws, "con clave" if args.clave_ws else "pública")
         tareas.append(asyncio.ensure_future(servidor_ws.serve_forever()))
     if getattr(args, "duckdns_dominio", "") and getattr(args, "duckdns_token", ""):
         tareas.append(asyncio.ensure_future(AvisoDuckDNS(args.duckdns_dominio, args.duckdns_token).bucle()))
@@ -615,6 +619,8 @@ def main():
     p.add_argument("--host-ws", default="127.0.0.1",
                    help="Dirección del WebSocket local (dejala en 127.0.0.1: sólo la usa cloudflared)")
     p.add_argument("--ruta-ws", default="/puente")
+    p.add_argument("--clave-ws", default=os.environ.get("PUENTE_CLAVE_WS", ""),
+                   help="Clave para la entrada por WebSocket (vacía = pública, como AnyDesk)")
     p.add_argument("--generar-certificado", action="store_true",
                    help="Crea --cert y --clave-tls si no existen, muestra la huella y sale")
     args = p.parse_args()
@@ -625,7 +631,7 @@ def main():
                                      ("puerto", "puerto"), ("archivo_ids", "archivo_ids"),
                                      ("registro", "registro"), ("duckdns_dominio", "duckdns_dominio"),
                                      ("duckdns_token", "duckdns_token"), ("puerto_ws", "puerto_ws"),
-                                     ("ruta_ws", "ruta_ws")):
+                                     ("ruta_ws", "ruta_ws"), ("clave_ws", "clave_ws")):
             if conf.get(clave_json) not in (None, ""):
                 setattr(args, atributo, conf[clave_json])
     manejadores = [logging.StreamHandler()]

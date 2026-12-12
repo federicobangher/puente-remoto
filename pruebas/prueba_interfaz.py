@@ -97,6 +97,11 @@ def despues(ms, f):
 
 
 def menu_bandeja():
+    import time as _t
+    for _ in range(100):                  # el ícono se crea en otro hilo al arrancar
+        if app.bandeja.icono is not None:
+            break
+        _t.sleep(0.1)
     return [(i.text, bool(i.checked)) for i in app.bandeja.icono.menu.items if i.visible and i.text]
 
 
