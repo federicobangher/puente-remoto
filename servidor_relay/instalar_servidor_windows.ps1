@@ -30,6 +30,18 @@ $Origen = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Paso($t) { Write-Host "==> $t" -ForegroundColor White }
 function Bien($t) { Write-Host "    OK  $t" -ForegroundColor Green }
+# Windows PowerShell 5.1 con 'Stop' corta todo si un programa externo escribe en stderr
+# (por ejemplo schtasks cuando la tarea todavía no existe). Estos dos ayudantes lo evitan.
+function Callado {
+    $ErrorActionPreference = 'Continue'
+    $resto = @(); if ($args.Count -gt 1) { $resto = $args[1..($args.Count - 1)] }
+    & $args[0] @resto 2>$null
+}
+function Mostrando {
+    $ErrorActionPreference = 'Continue'
+    $resto = @(); if ($args.Count -gt 1) { $resto = $args[1..($args.Count - 1)] }
+    & $args[0] @resto 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { Write-Host "    $($_.Exception.Message)" -ForegroundColor DarkGray } else { $_ } }
+}
 function Aviso($t) { Write-Host "    !   $t" -ForegroundColor Red }
 function Fallar($t) {
     Write-Host ''
@@ -46,8 +58,8 @@ if (-not $Silencioso) { $Host.UI.RawUI.WindowTitle = 'Servidor intermediario de 
 # ---------------------------------------------------------------- desinstalar
 if ($Desinstalar) {
     Paso 'Quitando el servidor intermediario...'
-    & schtasks.exe /End /TN $Tarea 2>$null | Out-Null
-    & schtasks.exe /Delete /TN $Tarea /F 2>$null | Out-Null
+    Callado schtasks.exe /End /TN $Tarea | Out-Null
+    Callado schtasks.exe /Delete /TN $Tarea /F | Out-Null
     Get-NetFirewallRule -DisplayName $Regla -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like '*PuenteRemotoServidor*relay.py*' } |
@@ -62,7 +74,7 @@ if ($Desinstalar) {
 Paso 'Buscando Python...'
 function Info-Python([string]$exe) {
     try {
-        $s = & $exe -c "import sys,struct; print(sys.executable); print('%d.%d.%d' % sys.version_info[:3]); print(8*struct.calcsize('P'))" 2>$null
+        $s = @(Callado $exe -c "import sys,struct; print(sys.executable); print('%d.%d.%d' % sys.version_info[:3]); print(8*struct.calcsize('P'))")
         if ($LASTEXITCODE -eq 0 -and $s -and $s.Count -ge 3) {
             return [pscustomobject]@{ Ruta = $s[0].Trim(); Version = [version]$s[1].Trim(); Bits = $s[2].Trim() }
         }
@@ -71,7 +83,7 @@ function Info-Python([string]$exe) {
 }
 $rutas = New-Object System.Collections.Generic.List[string]
 if (Get-Command py -ErrorAction SilentlyContinue) {
-    foreach ($l in (& py -0p 2>$null)) { if ($l -match '([A-Za-z]:\\.*?python\.exe)') { $rutas.Add($matches[1].Trim()) } }
+    foreach ($l in (Callado py -0p)) { if ($l -match '([A-Za-z]:\\.*?python\.exe)') { $rutas.Add($matches[1].Trim()) } }
 }
 foreach ($base in @('HKLM:\Software\Python', 'HKCU:\Software\Python')) {
     foreach ($e in (Get-ChildItem $base -ErrorAction SilentlyContinue)) {
@@ -98,10 +110,10 @@ Bien "Python $($python.Version) en $($python.Ruta)"
 
 # ---------------------------------------------------------------- archivos
 Paso "Instalando en $Dir..."
-& schtasks.exe /End /TN $Tarea 2>$null | Out-Null
+Callado schtasks.exe /End /TN $Tarea | Out-Null
 New-Item -ItemType Directory -Force -Path $Dir, "$Dir\registros" | Out-Null
 # Sólo SYSTEM y Administradores (acá están la clave y el certificado)
-& icacls.exe $Dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+Mostrando icacls.exe $Dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 Copy-Item (Join-Path $Origen 'relay.py') "$Dir\relay.py" -Force
 Copy-Item (Join-Path $Origen 'requirements.txt') "$Dir\requirements.txt" -Force
 
@@ -110,11 +122,11 @@ $vpy = "$venv\Scripts\python.exe"
 $base = if (Test-Path "$venv\pyvenv.cfg") { (Get-Content "$venv\pyvenv.cfg" | Where-Object { $_ -like 'home*' }) } else { '' }
 if (-not (Test-Path $vpy) -or $base -notlike "*$(Split-Path $python.Ruta)*") {
     Remove-Item $venv -Recurse -Force -ErrorAction SilentlyContinue
-    & $python.Ruta -m venv $venv
+    Mostrando $python.Ruta -m venv $venv | Out-Host
     if ($LASTEXITCODE -ne 0) { Fallar 'No se pudo crear el entorno de Python.' }
 }
 Paso 'Instalando librerías (verificadas con hash)...'
-& $vpy -m pip install --disable-pip-version-check --no-warn-script-location -q --require-hashes --only-binary=:all: -r "$Dir\requirements.txt"
+Mostrando $vpy -m pip install --disable-pip-version-check --no-warn-script-location -q --require-hashes --only-binary=:all: -r "$Dir\requirements.txt"
 if ($LASTEXITCODE -ne 0) { Fallar 'No se pudieron instalar las librerías (cryptography).' }
 Bien 'Librerías instaladas'
 
@@ -142,7 +154,7 @@ $conf.registro = "$Dir\registros\relay.log"
 if ($DuckDNSDominio) { $conf.duckdns_dominio = $DuckDNSDominio }
 if ($DuckDNSToken) { $conf.duckdns_token = $DuckDNSToken }
 $conf | ConvertTo-Json | Set-Content -LiteralPath $confRuta -Encoding UTF8
-$huella = (& $vpy "$Dir\relay.py" --generar-certificado --cert "$Dir\cert.pem" --clave-tls "$Dir\clave_tls.pem" | Select-Object -Last 1)
+$huella = (Mostrando $vpy "$Dir\relay.py" --generar-certificado --cert "$Dir\cert.pem" --clave-tls "$Dir\clave_tls.pem" | Select-Object -Last 1)
 if ($LASTEXITCODE -ne 0 -or $huella -notmatch '^[0-9a-f]{64}$') { Fallar 'No se pudo crear o leer el certificado TLS.' }
 Bien 'Clave y certificado TLS listos'
 
