@@ -69,6 +69,7 @@ VALORES = {
     "renovar_password_cada": "diaria",  # contraseña temporal: nunca, diaria (00:00), 12h, 6h, 1h
     "escucha_lan": True,
     "puerto": 47070,              # 7070 lo usa AnyDesk
+    "relay_automatico": True,         # sin servidor propio: usar los de Puente Remoto (como AnyDesk)
     "relay_host": "",
     "relay_puerto": 7075,
     "relay_clave": "",                # protegida (DPAPI)
@@ -93,7 +94,7 @@ RENOVACIONES = {"nunca": "Nunca", "diaria": "Todos los días a las 00:00", "12h"
                 "6h": "Cada 6 horas", "1h": "Cada hora"}
 
 CLAVES_POLITICA = {
-    "relay_host": str, "relay_puerto": int, "relay_clave": str, "relay_tls": bool,
+    "relay_automatico": bool, "relay_host": str, "relay_puerto": int, "relay_clave": str, "relay_tls": bool,
     "relay_huella_tls": str, "escucha_lan": bool, "puerto": int,
     "pedir_confirmacion": bool, "permitir_desatendido": bool, "permitir_archivos": bool,
     "permitir_portapapeles": bool, "permitir_control_saliente": bool,

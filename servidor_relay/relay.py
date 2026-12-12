@@ -317,8 +317,75 @@ async def principal(args):
              "sí" if args.clave else "NO", "sí" if relay.verificar_firmas else "NO")
     if not args.clave:
         log.warning("Sin clave: cualquiera puede usar este servidor. Usá --clave.")
+    tareas = []
+    if getattr(args, "duckdns_dominio", "") and getattr(args, "duckdns_token", ""):
+        tareas.append(asyncio.ensure_future(AvisoDuckDNS(args.duckdns_dominio, args.duckdns_token).bucle()))
     async with servidor:
         await servidor.serve_forever()
+
+
+# ------------------------------------------------------------------ DNS dinámico
+class AvisoDuckDNS:
+    """Avisa la IP pública de la casa a DuckDNS (gratis) cada 5 minutos, para que
+    los programas encuentren el servidor siempre por el mismo nombre aunque la
+    IP cambie. DuckDNS toma la IP de la conexión: no hace falta averiguarla."""
+
+    def __init__(self, dominio: str, token: str, cada: int = 300):
+        self.dominio = dominio.strip().lower().removesuffix(".duckdns.org")
+        self.token = token.strip()
+        self.cada = cada
+        self.ultimo = ""
+
+    def avisar(self) -> bool:
+        import urllib.parse
+        import urllib.request
+        url = "https://www.duckdns.org/update?" + urllib.parse.urlencode(
+            {"domains": self.dominio, "token": self.token, "verbose": "true"})
+        try:
+            with urllib.request.urlopen(url, timeout=20) as r:
+                respuesta = r.read(512).decode("utf-8", "replace").split("\n")
+        except OSError as e:
+            log.warning("DuckDNS: no se pudo avisar la IP (%s)", e)
+            return False
+        if respuesta[0].strip() != "OK":
+            log.error("DuckDNS rechazó el aviso: revisá el dominio y el token")
+            return False
+        ip = respuesta[1].strip() if len(respuesta) > 1 else ""
+        if ip != self.ultimo:
+            log.info("DuckDNS: %s.duckdns.org -> %s", self.dominio, ip)
+            self.ultimo = ip
+        return True
+
+    async def bucle(self):
+        while True:
+            await asyncio.get_running_loop().run_in_executor(None, self.avisar)
+            await asyncio.sleep(self.cada)
+
+
+def generar_certificado(cert: str, clave_tls: str):
+    """Certificado TLS propio (10 años) sin necesitar openssl (Windows)."""
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    k = ec.generate_private_key(ec.SECP256R1())
+    nombre = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "puente-relay")])
+    ahora = datetime.datetime.now(datetime.timezone.utc)
+    c = (x509.CertificateBuilder().subject_name(nombre).issuer_name(nombre).public_key(k.public_key())
+         .serial_number(x509.random_serial_number()).not_valid_before(ahora - datetime.timedelta(days=1))
+         .not_valid_after(ahora + datetime.timedelta(days=3650)).sign(k, hashes.SHA256()))
+    with open(clave_tls, "wb") as f:
+        f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()))
+    with open(cert, "wb") as f:
+        f.write(c.public_bytes(serialization.Encoding.PEM))
+
+
+def huella_certificado(cert: str) -> str:
+    with open(cert, "rb") as f:
+        der = ssl.PEM_cert_to_DER_cert(f.read().decode("ascii"))
+    return hashlib.sha256(der).hexdigest()
 
 
 def main():
@@ -332,8 +399,37 @@ def main():
                    help="No verificar firmas Ed25519 (sólo si no se puede instalar 'cryptography')")
     p.add_argument("--archivo-ids", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "ids_registrados.json"))
+    p.add_argument("--config", default=os.environ.get("PUENTE_CONFIG", ""),
+                   help="Archivo JSON con clave, cert, clave_tls, puerto, duckdns_dominio, duckdns_token "
+                        "(lo usa el instalador de Windows)")
+    p.add_argument("--registro", default="", help="Archivo de registro (se rota solo)")
+    p.add_argument("--duckdns-dominio", default=os.environ.get("PUENTE_DUCKDNS_DOMINIO", ""))
+    p.add_argument("--duckdns-token", default=os.environ.get("PUENTE_DUCKDNS_TOKEN", ""))
+    p.add_argument("--generar-certificado", action="store_true",
+                   help="Crea --cert y --clave-tls si no existen, muestra la huella y sale")
     args = p.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.config:
+        with open(args.config, "r", encoding="utf-8-sig") as f:
+            conf = json.load(f)
+        for clave_json, atributo in (("clave", "clave"), ("cert", "cert"), ("clave_tls", "clave_tls"),
+                                     ("puerto", "puerto"), ("archivo_ids", "archivo_ids"),
+                                     ("registro", "registro"), ("duckdns_dominio", "duckdns_dominio"),
+                                     ("duckdns_token", "duckdns_token")):
+            if conf.get(clave_json) not in (None, ""):
+                setattr(args, atributo, conf[clave_json])
+    manejadores = [logging.StreamHandler()]
+    if args.registro:
+        from logging.handlers import RotatingFileHandler
+        os.makedirs(os.path.dirname(os.path.abspath(args.registro)), exist_ok=True)
+        manejadores = [RotatingFileHandler(args.registro, maxBytes=2_000_000, backupCount=3, encoding="utf-8")]
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=manejadores)
+    if args.generar_certificado:
+        if not (args.cert and args.clave_tls):
+            p.error("--generar-certificado necesita --cert y --clave-tls")
+        if not os.path.exists(args.cert):
+            generar_certificado(args.cert, args.clave_tls)
+        print(huella_certificado(args.cert))
+        return
     if not HAY_FIRMAS and not args.sin_firmas:
         p.error("Falta la librería 'cryptography' (sudo apt install python3-cryptography) "
                 "o usá --sin-firmas")

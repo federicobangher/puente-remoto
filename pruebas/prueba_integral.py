@@ -32,6 +32,9 @@ from puente.red import buscar_equipos  # noqa: E402
 from puente.servicio import Servicio  # noqa: E402
 
 TMP = tempfile.mkdtemp(prefix="puente_prueba_")
+# datos aparte de los reales y sin leer la lista de servidores de internet
+os.environ["PUENTE_DATOS"] = os.path.join(TMP, "datos")
+os.environ["PUENTE_SIN_LISTA_SERVIDORES"] = "1"
 FALLAS, TOTAL = [], [0]
 
 
@@ -312,6 +315,71 @@ def prueba_actualizacion():
         servidor.shutdown()
 
 
+def prueba_automatico(huella_tls, cfg_a, srv):
+    print("M) Conexión por internet automática (sólo con el ID, como AnyDesk)")
+    import http.server
+    from puente import servidores as S
+    bueno = {"nombre": "Servidor de prueba", "host": "127.0.0.1", "puerto": 17075,
+             "huella_tls": huella_tls.upper(), "clave": "secreto"}
+    caido = dict(bueno, nombre="Caído", puerto=17079)
+    malos = [{"host": "x y", "huella_tls": huella_tls}, {"host": "ok.com", "huella_tls": "abc"},
+             {"host": "ok.com", "huella_tls": huella_tls, "puerto": 70000}, "texto"]
+    lista = S.interpretar(json.dumps({"servidores": malos + [caido, bueno]}).encode())
+    ok([x.puerto for x in lista] == [17079, 17075] and all(x.tls for x in lista),
+       "la lista se valida (TLS y huella obligatorios; descarta lo inválido)")
+    # se lee de una dirección web (como GitHub) y se guarda
+    estado = {"cuerpo": json.dumps({"version": 1, "servidores": [caido, bueno]}).encode()}
+
+    class Web(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(estado["cuerpo"])
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{web.server_port}/servidores.json"
+    try:
+        ok(len(S.actualizar_lista(url) or []) == 2 and len(S.lista_guardada()) == 2,
+           "lee la lista de servidores y la guarda")
+        estado["cuerpo"] = b"{roto"
+        ok(S.actualizar_lista(url) is None and len(S.lista_guardada()) == 2,
+           "si la lista llega rota, sigue con la guardada")
+    finally:
+        web.shutdown()
+    # el equipo controlado se registra solo en los servidores (uno caído)
+    for k, v in (("relay_host", ""), ("relay_tls", False), ("relay_huella_tls", "")):
+        cfg_a[k] = v
+    cfg_a.fijar_relay_clave("")
+    cfg_a["relay_automatico"] = True
+    srv.reiniciar_red()
+    ok(esperar(lambda: srv.estado_relay[0] == "conectado", 10) and len(srv.relays) == 2,
+       f"se registra solo, sin configurar nada ({srv.estado_relay[1]})")
+    cv = nueva_cfg("visor_auto")
+    ok(S.servidores(cv) == lista, "el visor usa los servidores automáticos")
+    s5 = cliente.conectar(cfg_a["id"], "ClaveFija2026segura", cv, EquiposConocidos(os.path.join(TMP, "auto.json")))
+    s5.iniciar()
+    bucle_ack(s5)
+    ok(esperar(lambda: s5.cuadros > 5, 8), f"conexión sólo con el ID por internet, aunque un servidor esté caído "
+                                            f"({s5.cuadros} cuadros)")
+    s5.cerrar()
+    esperar(lambda: srv.sesion is None)
+    try:
+        cliente.conectar("999888777", "x", cv, EquiposConocidos(os.path.join(TMP, "auto.json")))
+        ok(False, "ID desconectado")
+    except P.ErrorProtocolo as e:
+        ok("no está conectado" in str(e), "un ID que no está conectado se explica claro")
+    cv["relay_automatico"] = False
+    ok(S.servidores(cv) == [], "se puede desactivar la conexión por internet")
+    cv["relay_host"] = "mi.servidor.com"
+    cv["relay_automatico"] = True
+    ok([x.host for x in S.servidores(cv)] == ["mi.servidor.com"], "un servidor propio reemplaza a los automáticos")
+    cfg_a["relay_automatico"] = False
+    srv.reiniciar_red()
+
+
 def prueba_version_24(srv):
     cfg_a = srv.cfg
     print("J) Errores de conexión claros, copias duplicadas y tareas de administrador")
@@ -446,6 +514,7 @@ def prueba_version_24(srv):
        "guarda contra bucles de reinicio")
 
     # 6) copias del programa registradas (para ofrecer cerrar la que ocupa el puerto)
+    datos_antes = os.environ.get("PUENTE_DATOS")
     os.environ["PUENTE_DATOS"] = os.path.join(TMP, "datos_j")
     try:
         ruta = plataforma.registrar_instancia()
@@ -456,7 +525,7 @@ def prueba_version_24(srv):
         ok(plataforma.cerrar_proceso(hijo.pid) and hijo.wait(5) is not None, "cierra la otra copia")
         os.remove(ruta)
     finally:
-        os.environ.pop("PUENTE_DATOS", None)
+        os.environ["PUENTE_DATOS"] = datos_antes
 
 
 def prueba_version_26():
@@ -916,12 +985,14 @@ def main():
         imp_cfg.fijar_relay_clave("secreto")
         estados = []
         from puente.red import ClienteRelay
-        imp = ClienteRelay(imp_cfg, Identidad(imp_cfg.carpeta), lambda *a: None,
+        from puente.servidores import servidores as _servidores
+        imp = ClienteRelay(_servidores(imp_cfg)[0], imp_cfg, Identidad(imp_cfg.carpeta), lambda *a: None,
                            lambda e, d: estados.append((e, d)))
         imp.start()
         ok(esperar(lambda: any(e == "error" for e, _ in estados), 8),
            f"robo de ID rechazado: {[d for e, d in estados if e == 'error'][:1]}")
         imp.detener()
+        prueba_automatico(huella_tls, cfg_a, srv)
     finally:
         proc.terminate()
         salida = proc.communicate(timeout=5)[0].decode(errors="replace")

@@ -341,9 +341,12 @@ class VentanaConfiguracion(tk.Toplevel):
         r = self._pestana(nb, "Red e internet")
         self._check(r, "escucha_lan", "Aceptar conexiones directas en la red local")
         self._texto(r, "puerto", "Puerto en la red local (TCP)", ancho=10)
-        ttk.Label(r, text="Servidor intermediario (para conectarse por internet)",
+        ttk.Label(r, text="Conexión por internet (sólo con el ID, como AnyDesk)",
                   style="Titulo.TLabel").pack(anchor="w", pady=(14, 2))
-        self._texto(r, "relay_host", "Dirección (IP pública o dominio; vacío = sólo red local)")
+        self._check(r, "relay_automatico", "Usar los servidores de Puente Remoto (automático)")
+        ttk.Label(r, text="Servidor propio (opcional; si lo completás, se usa éste en lugar de los automáticos):",
+                  style="Tenue.TLabel").pack(anchor="w", pady=(10, 0))
+        self._texto(r, "relay_host", "Dirección (IP pública o dominio; vacío = automático)")
         self._texto(r, "relay_puerto", "Puerto", ancho=10)
         self.v_rclave = tk.StringVar(value=cfg.relay_clave())
         self._entrada_libre(r, "Clave del servidor", self.v_rclave, show="•",

@@ -584,11 +584,13 @@ class App:
         else:
             self.lbl_lan.configure(text=f"✖  Red local: {self.servicio.estado_lan}", fg=T.ROJO_CLARO)
         estado, detalle = self.servicio.estado_relay
-        host = self.cfg["relay_host"]
-        candado = " (TLS)" if self.cfg["relay_tls"] else ""
-        textos = {"apagado": ("○  Internet: sin servidor intermediario", T.TENUE),
-                  "conectado": (f"●  Internet: conectado a {host}{candado}", T.VERDE),
-                  "conectando": (f"○  Internet: conectando a {host}…", T.TENUE)}
+        propio = bool(self.cfg["relay_host"])
+        apagado = ("○  Internet: desactivado (sólo red local)" if propio or not self.cfg["relay_automatico"]
+                   else "○  Internet: buscando los servidores de Puente Remoto…")
+        textos = {"apagado": (apagado, T.TENUE),
+                  "conectado": ("●  Internet: listo, te pueden encontrar por tu ID"
+                                + (f" ({detalle})" if propio or len(self.servicio.relays) > 1 else ""), T.VERDE),
+                  "conectando": ("○  Internet: conectando…", T.TENUE)}
         texto, color = textos.get(estado, (f"✖  Internet: {detalle}", T.ROJO_CLARO))
         self.lbl_relay.configure(text=texto, fg=color)
         if self.cfg.clave_desatendido():

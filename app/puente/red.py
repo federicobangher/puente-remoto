@@ -89,7 +89,8 @@ def normalizar_huella_tls(texto: str) -> str:
     return "".join(c for c in texto.lower() if c in "0123456789abcdef")
 
 
-def _abrir_relay(host, puerto, tls, huella_tls, espera=10):
+def _abrir_relay(srv, espera=10):
+    host, puerto, tls, huella_tls = srv.host, srv.puerto, srv.tls, srv.huella
     crudo = socket.create_connection((host, int(puerto)), timeout=espera)
     configurar_socket(crudo)
     if not tls:
@@ -132,14 +133,12 @@ def _leer_reto(sock) -> bytes:
     return reto
 
 
-def conectar_por_relay(cfg, id_destino: str, espera: float = 25.0) -> socket.socket:
-    sock = _abrir_relay(cfg["relay_host"], cfg["relay_puerto"], cfg["relay_tls"],
-                        cfg["relay_huella_tls"])
+def _conectar_un_relay(srv, id_destino: str, espera: float) -> socket.socket:
+    sock = _abrir_relay(srv)
     try:
         sock.settimeout(espera)
         reto = _leer_reto(sock)
-        enviar_linea_json(sock, {"op": "conectar", "id": id_destino,
-                                 "auth": _auth(cfg.relay_clave(), reto)})
+        enviar_linea_json(sock, {"op": "conectar", "id": id_destino, "auth": _auth(srv.clave, reto)})
         resp = leer_linea_json(sock)
     except (OSError, ErrorProtocolo) as e:
         sock.close()
@@ -148,15 +147,39 @@ def conectar_por_relay(cfg, id_destino: str, espera: float = 25.0) -> socket.soc
         raise ErrorProtocolo("El servidor intermediario no respondió")
     if not resp.get("ok"):
         sock.close()
-        raise ErrorProtocolo(resp.get("motivo") or "El servidor rechazó la conexión")
+        motivo = resp.get("motivo") or "El servidor rechazó la conexión"
+        if "no está conectado" in motivo:
+            raise SinEseEquipo(motivo)
+        raise ErrorProtocolo(motivo)
     return sock
+
+
+class SinEseEquipo(ErrorProtocolo):
+    """El servidor respondió, pero ese ID no está conectado a él."""
+
+
+def conectar_por_relay(servidores, id_destino: str, espera: float = 25.0) -> socket.socket:
+    """Prueba los servidores en orden: el equipo puede estar registrado en cualquiera."""
+    ultimo = None
+    for srv in servidores:
+        try:
+            return _conectar_un_relay(srv, id_destino, espera)
+        except SinEseEquipo as e:
+            ultimo = e
+        except (OSError, ErrorProtocolo) as e:
+            log.info("Servidor %s: %s", srv.host, e)
+            if ultimo is None or not isinstance(ultimo, SinEseEquipo):
+                ultimo = e if isinstance(e, ErrorProtocolo) else ErrorProtocolo(
+                    "No se pudo contactar al servidor intermediario")
+    raise ultimo or ErrorProtocolo("No hay servidor intermediario")
 
 
 class ClienteRelay(threading.Thread):
     """Mantiene este equipo registrado en el servidor intermediario."""
 
-    def __init__(self, cfg, identidad, al_conectar, al_estado):
+    def __init__(self, srv, cfg, identidad, al_conectar, al_estado):
         super().__init__(daemon=True, name="relay")
+        self.srv = srv
         self.cfg = cfg
         self.identidad = identidad
         self.al_conectar = al_conectar
@@ -197,19 +220,18 @@ class ClienteRelay(threading.Thread):
             self.sock = None
 
     def _sesion(self):
-        cfg = self.cfg
-        self.sock = _abrir_relay(cfg["relay_host"], cfg["relay_puerto"], cfg["relay_tls"],
-                                 cfg["relay_huella_tls"])
+        cfg, srv = self.cfg, self.srv
+        self.sock = _abrir_relay(srv)
         self.sock.settimeout(15)
         reto = _leer_reto(self.sock)
         firma = self.identidad.firmar(b"PR2-relay-registro" + reto + cfg["id"].encode())
         enviar_linea_json(self.sock, {"op": "registrar", "id": cfg["id"],
                                       "ident": b64(self.identidad.publica), "firma": b64(firma),
-                                      "auth": _auth(cfg.relay_clave(), reto)})
+                                      "auth": _auth(srv.clave, reto)})
         resp = leer_linea_json(self.sock)
         if not resp.get("ok"):
             raise ErrorProtocolo(resp.get("motivo") or "Registro rechazado")
-        log.info("Registrado en el servidor intermediario %s", cfg["relay_host"])
+        log.info("Registrado en el servidor intermediario %s", srv.host)
         self.al_estado("conectado", "")
         self.sock.settimeout(1.0)
         ultimo_ping = ultimo_dato = time.monotonic()
@@ -244,14 +266,12 @@ class ClienteRelay(threading.Thread):
                                            str(msg.get("origen", "internet"))[:64])).start()
 
     def _unir(self, token, origen):
-        cfg = self.cfg
+        srv = self.srv
         try:
-            sock = _abrir_relay(cfg["relay_host"], cfg["relay_puerto"], cfg["relay_tls"],
-                                cfg["relay_huella_tls"])
+            sock = _abrir_relay(srv)
             sock.settimeout(15)
             reto = _leer_reto(sock)
-            enviar_linea_json(sock, {"op": "unir", "token": token,
-                                     "auth": _auth(cfg.relay_clave(), reto)})
+            enviar_linea_json(sock, {"op": "unir", "token": token, "auth": _auth(srv.clave, reto)})
             resp = leer_linea_json(sock)
             if not resp.get("ok"):
                 sock.close()

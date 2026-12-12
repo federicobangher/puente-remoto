@@ -22,6 +22,7 @@ for _flujo in (sys.stdout, sys.stderr):
 sys.path.insert(0, os.path.join(AQUI, "..", "app"))
 os.environ["PUENTE_DATOS"] = tempfile.mkdtemp(prefix="puente_gui_")
 os.environ["PUENTE_POLITICA"] = os.path.join(AQUI, "no_existe.json")
+os.environ["PUENTE_SIN_LISTA_SERVIDORES"] = "1"
 
 import mss  # noqa: E402
 from PIL import Image  # noqa: E402

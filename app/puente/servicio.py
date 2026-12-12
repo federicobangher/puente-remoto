@@ -1,6 +1,7 @@
 """Servicio del equipo controlado: escucha, servidor intermediario,
 contraseñas, bloqueo por intentos fallidos y coordinación de sesiones."""
 import logging
+import os
 import threading
 import time
 
@@ -12,6 +13,7 @@ from .plataforma import es_otra_instancia, proceso_en_puerto
 from .red import PUERTOS_ALTERNATIVOS
 from .red import ClienteRelay, EscuchaDirecta, RespondedorLAN
 from .registro import auditar
+from .servidores import actualizar_lista, servidores
 
 log = logging.getLogger("puente.servicio")
 
@@ -31,7 +33,9 @@ class Servicio:
         self.ui = ui
         self.fabrica_captura = fabrica_captura
         self.entrada = entrada
-        self.escucha = self.relay = self.busqueda = None
+        self.escucha = self.busqueda = None
+        self.relays = []                # uno por servidor intermediario
+        self._estados_relay = {}
         self.sesion = None
         self._reserva = None
         self._generacion = 0
@@ -97,6 +101,37 @@ class Servicio:
     # ------------------------------------------------------------ red
     def iniciar(self):
         self.reiniciar_red()
+        if not os.environ.get("PUENTE_SIN_LISTA_SERVIDORES"):
+            threading.Thread(target=self._mantener_lista_servidores, daemon=True, name="lista-servidores").start()
+
+    def _mantener_lista_servidores(self):
+        """Lee de GitHub la lista de servidores de Puente Remoto al arrancar y
+        cada 6 horas; si cambió, se vuelve a registrar en los nuevos."""
+        while True:
+            if not self.cfg["relay_host"] and self.cfg["relay_automatico"]:
+                actuales = [r.srv for r in self.relays]
+                nueva = actualizar_lista()
+                if nueva is not None and nueva != actuales:
+                    log.info("Lista de servidores intermediarios actualizada: %s", [x.host for x in nueva])
+                    self._iniciar_relays()
+            time.sleep(6 * 3600)
+
+    def _iniciar_relays(self):
+        for r in self.relays:
+            try:
+                r.detener()
+            except Exception:
+                log.exception("Error al detener el cliente del servidor")
+        self.relays, self._estados_relay = [], {}
+        lista = servidores(self.cfg)
+        for srv in lista:
+            r = ClienteRelay(srv, self.cfg, self.identidad, self._entrante,
+                             lambda estado, detalle, srv=srv: self._estado_relay(srv, estado, detalle))
+            self.relays.append(r)
+            r.start()
+        if not lista:
+            self.estado_relay = ("apagado", "")
+            self.ui.estado_red_cambiado()
 
     def reiniciar_red(self):
         self.detener()
@@ -115,11 +150,7 @@ class Servicio:
                 self.busqueda = None
         else:
             self.estado_lan = "Desactivada"
-        if self.cfg["relay_host"]:
-            self.relay = ClienteRelay(self.cfg, self.identidad, self._entrante, self._estado_relay)
-            self.relay.start()
-        else:
-            self._estado_relay("apagado", "")
+        self._iniciar_relays()
         self.ui.estado_red_cambiado()
 
     @property
@@ -177,18 +208,29 @@ class Servicio:
                 return
             self.ui.estado_red_cambiado()
 
-    def _estado_relay(self, estado, detalle):
-        self.estado_relay = (estado, detalle)
+    def _estado_relay(self, srv, estado, detalle):
+        self._estados_relay[srv.host] = (estado, detalle)
+        estados = [e for e, _ in self._estados_relay.values()]
+        n = len(self.relays) or 1
+        conectados = estados.count("conectado")
+        if conectados:
+            detalle = srv.texto if n == 1 else f"{conectados} de {n} servidores"
+            self.estado_relay = ("conectado", detalle)
+        elif "conectando" in estados:
+            self.estado_relay = ("conectando", "")
+        else:
+            self.estado_relay = ("error", detalle)
         self.ui.estado_red_cambiado()
 
     def detener(self):
-        for comp in (self.escucha, self.relay, self.busqueda):
+        for comp in [self.escucha, self.busqueda] + list(self.relays):
             if comp:
                 try:
                     comp.detener()
                 except Exception:
                     log.exception("Error al detener %s", comp)
-        self.escucha = self.relay = self.busqueda = None
+        self.escucha = self.busqueda = None
+        self.relays, self._estados_relay = [], {}
 
     # ------------------------------------------------------------ fuerza bruta
     def _bloqueado(self, origen) -> bool:

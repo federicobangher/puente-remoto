@@ -12,9 +12,10 @@ import time
 from . import protocolo as P
 from .identidad import EquiposConocidos, huella
 from .pantalla import Decodificador
-from .red import (PUERTO_DEFECTO, buscar_equipos, conectar_directo, conectar_por_relay, es_id,
+from .red import (PUERTO_DEFECTO, SinEseEquipo, buscar_equipos, conectar_directo, conectar_por_relay, es_id,
                   separar_host_puerto)
 from .registro import auditar
+from .servidores import servidores
 
 log = logging.getLogger("puente.cliente")
 TROZO_ARCHIVO = 256 * 1024
@@ -41,19 +42,29 @@ def abrir_conexion(destino: str, cfg, avisar=lambda texto: None):
                     return conectar_directo(eq["ip"], int(eq["puerto"])), id_dest
                 except OSError:
                     break
-        if cfg["relay_host"]:
-            avisar("Conectando por el servidor intermediario…")
+        lista = servidores(cfg)
+        if lista:
+            avisar("Conectando por internet…")
             try:
-                return conectar_por_relay(cfg, id_dest), id_dest
-            except OSError:
-                raise P.ErrorProtocolo("No se pudo contactar al servidor intermediario")
+                return conectar_por_relay(lista, id_dest), id_dest
+            except (SinEseEquipo, OSError, P.ErrorProtocolo) as e:
+                if sin_puerto:
+                    pass                    # abajo se explica lo de la red local
+                elif isinstance(e, OSError):
+                    raise P.ErrorProtocolo("No se pudo contactar al servidor intermediario")
+                elif not isinstance(e, SinEseEquipo):
+                    raise
+                else:
+                    raise P.ErrorProtocolo("Ese equipo no está conectado ahora.\n"
+                                       "Fijate que tenga Puente Remoto abierto (o el ícono junto al reloj) "
+                                       "y conexión a internet, y que el ID esté bien escrito.")
         if sin_puerto:
             raise P.ErrorProtocolo("Ese equipo está en tu red, pero no puede recibir conexiones: sus puertos "
                                    "los ocupan otros programas.\n"
                                    "En ese equipo tocá «Reintentar conexión» o «Cerrar el programa que "
                                    "ocupa el puerto».")
-        raise P.ErrorProtocolo("No se encontró ese ID en la red local.\n"
-                               "Para conectarte por internet configurá el servidor intermediario.")
+        raise P.ErrorProtocolo("No se encontró ese ID en la red local, y la conexión por internet "
+                               "está desactivada (Configuración > Red e internet).")
     host, puerto = separar_host_puerto(destino, 0)
     if not puerto:
         # sin puerto escrito: se le pregunta al equipo en cuál escucha (puede usar uno alternativo)
