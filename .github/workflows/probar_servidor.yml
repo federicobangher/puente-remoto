@@ -1,0 +1,38 @@
+# Prueba real contra el servidor público de Puente Remoto (servidores.json), desde
+# afuera de la casa: registro de un equipo, conexión sólo con el ID y datos ida y vuelta.
+# Corre cuando cambia la prueba o la lista de servidores, o a mano (Actions > Run workflow).
+# Herramienta creada por Federico Bangher
+name: Probar servidor público
+
+on:
+  push:
+    branches: [main]
+    paths: ['pruebas/prueba_servidor_publico.py', 'servidores.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  probar:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      - name: Preparar
+        run: python -m pip install --disable-pip-version-check -q cryptography==51.0.1 spake2==0.9
+      - name: Probar el servidor público
+        run: python -u pruebas/prueba_servidor_publico.py
