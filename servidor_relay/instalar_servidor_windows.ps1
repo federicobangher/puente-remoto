@@ -74,9 +74,9 @@ if ($Desinstalar) {
 Paso 'Buscando Python...'
 function Info-Python([string]$exe) {
     try {
-        $s = @(Callado $exe -c "import sys,struct; print(sys.executable); print('%d.%d.%d' % sys.version_info[:3]); print(8*struct.calcsize('P'))")
-        if ($LASTEXITCODE -eq 0 -and $s -and $s.Count -ge 3) {
-            return [pscustomobject]@{ Ruta = $s[0].Trim(); Version = [version]$s[1].Trim(); Bits = $s[2].Trim() }
+        $s = @(Callado $exe -c "import sys,struct; print(sys.executable); print('%d.%d.%d' % sys.version_info[:3]); print(8*struct.calcsize('P')); print(1 if getattr(sys, '_is_gil_enabled', lambda: True)() else 0)")
+        if ($LASTEXITCODE -eq 0 -and $s -and $s.Count -ge 4) {
+            return [pscustomobject]@{ Ruta = $s[0].Trim(); Version = [version]$s[1].Trim(); Bits = $s[2].Trim(); Gil = ($s[3].Trim() -eq '1') }
         }
     } catch { }
     return $null
@@ -101,10 +101,10 @@ Get-Command python.exe -All -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.Source -and $_.Source -notlike '*\WindowsApps\*') { $rutas.Add($_.Source) }
 }
 $python = $rutas | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique |
-    ForEach-Object { Info-Python $_ } | Where-Object { $_ -and $_.Bits -eq '64' -and $_.Version -ge [version]'3.12' } |
+    ForEach-Object { Info-Python $_ } | Where-Object { $_ -and $_.Bits -eq '64' -and $_.Gil -and $_.Version -ge [version]'3.12' -and $_.Version -lt [version]'3.16' } |
     Sort-Object Version -Descending | Select-Object -First 1
 if (-not $python) {
-    Fallar 'No se encontró Python 3.12 o más nuevo de 64 bits. Instalalo desde python.org (o instalá Puente Remoto, que lo instala solo) y volvé a ejecutar esto.'
+    Fallar 'No se encontró Python 3.12 a 3.15 de 64 bits (la edición normal, no la "sin GIL"). Instalalo desde python.org (o instalá Puente Remoto, que lo instala solo) y volvé a ejecutar esto.'
 }
 Bien "Python $($python.Version) en $($python.Ruta)"
 
@@ -119,8 +119,9 @@ Copy-Item (Join-Path $Origen 'requirements.txt') "$Dir\requirements.txt" -Force
 
 $venv = "$Dir\venv"
 $vpy = "$venv\Scripts\python.exe"
-$base = if (Test-Path "$venv\pyvenv.cfg") { (Get-Content "$venv\pyvenv.cfg" | Where-Object { $_ -like 'home*' }) } else { '' }
-if (-not (Test-Path $vpy) -or $base -notlike "*$(Split-Path $python.Ruta)*") {
+# Se rehace si se creó con otro Python (por ejemplo una edición "sin GIL" de un intento anterior)
+$cfgVenv = if (Test-Path "$venv\pyvenv.cfg") { Get-Content "$venv\pyvenv.cfg" -Raw } else { '' }
+if (-not (Test-Path $vpy) -or -not $cfgVenv.ToLower().Contains($python.Ruta.ToLower())) {
     Remove-Item $venv -Recurse -Force -ErrorAction SilentlyContinue
     Mostrando $python.Ruta -m venv $venv | Out-Host
     if ($LASTEXITCODE -ne 0) { Fallar 'No se pudo crear el entorno de Python.' }
