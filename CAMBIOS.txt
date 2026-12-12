@@ -1,6 +1,20 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.7.1  (diciembre 2026) - Ya no se corta por internet
+  - Corregido el corte "Error de conexión: [WinError 10035]" después de unos
+    minutos conectado por internet. La conexión segura se usaba desde dos
+    hilos a la vez (uno manda la imagen y otro recibe las confirmaciones) y,
+    cuando el servidor renovaba las claves, se rompía. Ahora la conexión
+    segura la usa un solo hilo por vez, sin que ninguno de los dos frene al
+    otro.
+  - Las imágenes muy grandes (más de 2 MB) se mandan en partes: antes el
+    servidor podía cortar la conexión.
+  - Servidor: un túnel cerrado se libera enseguida (antes tardaba hasta 10 s).
+  - Prueba nueva: 16 MB en cada sentido al mismo tiempo por el túnel seguro.
+    Sin el arreglo, la conexión se rompía; con el arreglo, nunca.
+  - 134 pruebas automáticas.
+
 2.7.0  (diciembre 2026) - Por internet sólo con el ID, como AnyDesk
   - Ya no hace falta configurar nada para conectarse entre casas distintas:
     el programa usa solo el servidor de Puente Remoto y basta con el ID y la

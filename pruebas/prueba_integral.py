@@ -443,7 +443,9 @@ class _BordeCloudflare(threading.Thread):
 
     def _atender(self, c):
         try:
-            t = self.ctx.wrap_socket(c, server_side=True)
+            from puente.red import SocketTLS
+            t = SocketTLS(self.ctx.wrap_socket(c, server_side=True))   # se usa desde dos hilos
+            t.settimeout(None)
             d = socket.create_connection(self.destino)
         except OSError:
             c.close()
@@ -469,6 +471,67 @@ class _BordeCloudflare(threading.Thread):
     def cerrar(self):
         self.activo = False
         self.sock.close()
+
+
+def _estres_bidireccional(url, total=16 * 1024 * 1024):
+    """Los dos lados mandan y reciben a la vez desde hilos distintos (como la imagen
+    y las confirmaciones), con recv cortados por tiempo. Antes esto podía romper TLS."""
+    import hashlib
+    import secrets
+    from puente import red
+    from puente.servidores import desde_url
+    srv = desde_url(url)
+    ident = Identidad(tempfile.mkdtemp(dir=TMP))
+    cfg = {"id": "8" + "".join(secrets.choice("0123456789") for _ in range(8))}
+    datos_a, datos_b = secrets.token_bytes(total), secrets.token_bytes(total)
+    resultado = {}
+    listo = threading.Event()
+
+    def mover(sock, enviar, clave):
+        h, n = hashlib.sha256(), 0
+        sock.settimeout(0.3)
+
+        paso = 100000 if clave == "visor" else 3000000      # también mensajes grandes (más de 2 MB)
+
+        def mandar():
+            for i in range(0, len(enviar), paso):
+                sock.sendall(enviar[i:i + paso])
+        t = threading.Thread(target=mandar, daemon=True)
+        t.start()
+        fin = time.monotonic() + 60
+        while n < total and time.monotonic() < fin:
+            try:
+                trozo = sock.recv(65536)
+            except socket.timeout:
+                continue
+            if not trozo:
+                break
+            h.update(trozo)
+            n += len(trozo)
+        t.join(60)
+        resultado[clave] = (n, h.hexdigest())
+
+    def al_conectar(sock, origen):
+        mover(sock, datos_b, "anfitrion")
+        listo.set()
+        time.sleep(0.5)
+        sock.close()
+
+    estados = []
+    anf = red.ClienteRelay(srv, cfg, ident, al_conectar, lambda e, d: estados.append(e))
+    anf.start()
+    try:
+        if not esperar(lambda: "conectado" in estados, 10):
+            return False
+        sock = red.conectar_por_relay([srv], cfg["id"])
+        mover(sock, datos_a, "visor")
+        listo.wait(60)
+        sock.close()
+    finally:
+        anf.detener()
+    esperado_a = (total, hashlib.sha256(datos_a).hexdigest())
+    esperado_b = (total, hashlib.sha256(datos_b).hexdigest())
+    return resultado.get("anfitrion") == esperado_a and resultado.get("visor") == esperado_b
 
 
 def prueba_cloudflare(cfg_a, srv):
@@ -525,6 +588,7 @@ def prueba_cloudflare(cfg_a, srv):
                                                 f"{s.canal.bytes_rx // 1024} KB)")
         s.cerrar()
         ok(esperar(lambda: srv.sesion is None, 8), "la sesión se cierra en orden también por el túnel")
+        ok(_estres_bidireccional(url), "16 MB en cada sentido al mismo tiempo por el túnel TLS, sin cortes")
         directo = nueva_cfg("visor_cf_directo", relay_host="127.0.0.1", relay_puerto=17088, relay_tls=False)
         try:
             cliente.conectar(cfg_a["id"], "x", directo, conocidos)

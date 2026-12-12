@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import select
 import socket
 import ssl
 import threading
@@ -89,6 +90,108 @@ def normalizar_huella_tls(texto: str) -> str:
     return "".join(c for c in texto.lower() if c in "0123456789abcdef")
 
 
+class SocketTLS:
+    """Conexión TLS que se puede usar desde varios hilos a la vez (uno mandando la
+    imagen y otro recibiendo confirmaciones). Un objeto SSL no admite eso: cuando el
+    servidor renueva claves en medio de la sesión (Cloudflare lo hace), mandar y
+    recibir al mismo tiempo rompía la conexión (WinError 10035 en Windows).
+    Acá el SSL trabaja sin bloquear y siempre de a un hilo por vez; las esperas se
+    hacen afuera del candado, así ninguno de los dos lados frena al otro."""
+
+    TROZO = 65536
+
+    def __init__(self, ssock):
+        self._s = ssock
+        self._timeout = ssock.gettimeout()
+        ssock.setblocking(False)
+        self._lock = threading.Lock()
+        self._cerrado = False
+
+    def _limite(self):
+        return None if self._timeout is None else time.monotonic() + self._timeout
+
+    def _esperar(self, leer: bool, limite):
+        if self._cerrado:
+            raise OSError("conexión cerrada")
+        restante = None if limite is None else limite - time.monotonic()
+        if restante is not None and restante <= 0:
+            raise socket.timeout("timed out")
+        espera = 0.5 if restante is None else min(restante, 0.5)   # revisa seguido si se cerró
+        try:
+            r, w, x = select.select([self._s] if leer else [], [] if leer else [self._s], [self._s], espera)
+        except (OSError, ValueError):
+            if self._cerrado:
+                raise OSError("conexión cerrada")
+            raise
+
+    def recv(self, n):
+        limite = self._limite()
+        while True:
+            with self._lock:
+                try:
+                    return self._s.recv(n)
+                except ssl.SSLWantReadError:
+                    leer = True
+                except ssl.SSLWantWriteError:
+                    leer = False
+                except BlockingIOError:
+                    leer = True
+            self._esperar(leer, limite)
+
+    def sendall(self, datos):
+        vista = memoryview(datos)
+        limite = self._limite()
+        while vista:
+            trozo = vista[:self.TROZO]
+            with self._lock:
+                try:
+                    enviados = self._s.send(trozo)
+                except ssl.SSLWantWriteError:
+                    enviados, leer = 0, False
+                except ssl.SSLWantReadError:
+                    enviados, leer = 0, True
+                except BlockingIOError:
+                    enviados, leer = 0, False
+            if enviados:
+                vista = vista[enviados:]
+                limite = self._limite()            # hubo avance: el plazo vuelve a empezar
+            else:
+                self._esperar(leer, limite)
+
+    def send(self, datos):
+        self.sendall(datos)
+        return len(datos)
+
+    def settimeout(self, t):
+        self._timeout = t
+
+    def gettimeout(self):
+        return self._timeout
+
+    def setsockopt(self, *a):
+        self._s.setsockopt(*a)
+
+    def getpeercert(self, *a, **k):
+        return self._s.getpeercert(*a, **k)
+
+    def getpeername(self):
+        return self._s.getpeername()
+
+    def fileno(self):
+        return self._s.fileno()
+
+    def shutdown(self, como):
+        with self._lock:
+            self._s.shutdown(como)
+
+    def close(self):
+        self._cerrado = True
+        try:
+            self._s.close()
+        except OSError:
+            pass
+
+
 class SocketWS:
     """Un socket que habla WebSocket por debajo (para servidores detrás de
     Cloudflare Tunnel). Ofrece lo que usa el resto del programa: recv, sendall,
@@ -119,6 +222,7 @@ class SocketWS:
         else:
             cab = bytes([0x80 | opcode, 0x80 | 127]) + n.to_bytes(8, "big")
         mascara = _os.urandom(4)
+        datos = bytes(datos)
         if n:
             m = (mascara * (n // 4 + 1))[:n]
             datos = (int.from_bytes(datos, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
@@ -130,9 +234,12 @@ class SocketWS:
                 raise OSError("conexión cerrada")
             self._s.sendall(self._trama(opcode, bytes(datos)))
 
+    MAX_ENVIO = 512 * 1024          # el servidor acepta tramas de hasta 2 MB: se manda en partes
+
     def sendall(self, datos):
-        if datos:
-            self._enviar_trama(0x2, datos)
+        datos = memoryview(datos)
+        for i in range(0, len(datos), self.MAX_ENVIO):
+            self._enviar_trama(0x2, datos[i:i + self.MAX_ENVIO])
 
     def send(self, datos):
         self.sendall(datos)
@@ -265,7 +372,7 @@ def _abrir_ws(srv, espera=10):
         sock.close()
         estado = lineas[0][:60] if lineas else "?"
         raise ErrorProtocolo(f"El servidor intermediario no está disponible ({estado})")
-    return SocketWS(sock, sobrante)
+    return SocketWS(SocketTLS(sock), sobrante)
 
 
 def _abrir_relay(srv, espera=10):
@@ -295,7 +402,7 @@ def _abrir_relay(srv, espera=10):
             sock.close()
             raise ErrorProtocolo("La huella TLS del servidor intermediario NO coincide. "
                                  "Posible suplantación: conexión cancelada.")
-    return sock
+    return SocketTLS(sock)
 
 
 def _auth(clave: str, reto: bytes) -> str:

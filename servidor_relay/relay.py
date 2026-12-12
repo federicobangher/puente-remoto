@@ -281,7 +281,7 @@ class Relay:
 
     async def _vigilar(self, ultima, w1, w2):
         while not (w1.is_closing() and w2.is_closing()):
-            await asyncio.sleep(10)
+            await asyncio.sleep(1)                 # así un túnel cerrado se libera enseguida
             if time.monotonic() - ultima[0] > self.inactividad_tunel:
                 log.info("Túnel cerrado por inactividad")
                 self._cerrar(w1)
