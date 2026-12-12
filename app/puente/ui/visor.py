@@ -9,6 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
+from .. import VERSION
 from ..pantalla import CALIDADES
 from ..plataforma import abrir_carpeta, carpeta_capturas
 from . import tema as T
@@ -71,6 +72,9 @@ class VentanaVisor(tk.Toplevel):
         self._foto = None
         self._tam_mostrado = (1, 1)
         self._origen = (0, 0)
+        self._mouse_dentro = False
+        self._dibujo_ms = 0.0
+        self._diag = None
         self._mov_pendiente = None
         self._teclas = set()
         self._cerrando = False
@@ -136,6 +140,8 @@ class VentanaVisor(tk.Toplevel):
         menu.add_command(label="Guardar captura de pantalla", command=self._guardar_captura)
         self.var_clip = tk.BooleanVar(value=True)
         menu.add_checkbutton(label="Compartir portapapeles", variable=self.var_clip)
+        menu.add_separator()
+        menu.add_command(label="Diagnóstico de la conexión", command=self._abrir_diagnostico)
         self._menu = menu
         mb["menu"] = menu
         mb.pack(side="left", padx=4)
@@ -185,7 +191,8 @@ class VentanaVisor(tk.Toplevel):
         lz.bind("<Button-5>", lambda e: self._rueda_linux(e, -120))
         lz.bind("<KeyPress>", self._al_tecla_abajo)
         lz.bind("<KeyRelease>", self._al_tecla_arriba)
-        lz.bind("<Enter>", lambda e: lz.focus_set())
+        lz.bind("<Enter>", self._al_entrar)
+        lz.bind("<Leave>", self._al_salir)
         lz.bind("<FocusOut>", lambda e: self._soltar_teclas())
 
     # ------------------------------------------------------------ bucle
@@ -211,6 +218,13 @@ class VentanaVisor(tk.Toplevel):
         datos = self.sesion.tomar_para_dibujar()
         if datos is None:
             return
+        t0 = time.monotonic()
+        try:
+            self._dibujar_datos(datos)
+        finally:
+            self._dibujo_ms = 0.9 * self._dibujo_ms + 0.1 * (time.monotonic() - t0) * 1000
+
+    def _dibujar_datos(self, datos):
         trozo, zona, tam, cursor = datos
         cw = max(1, self.lienzo.winfo_width())
         ch = max(1, self.lienzo.winfo_height())
@@ -243,7 +257,9 @@ class VentanaVisor(tk.Toplevel):
             self._origen, self._tam_mostrado = (ox, oy), (w, h)
             self.lienzo.coords(self.item_img, ox, oy)
         self.lienzo.itemconfigure(self.item_texto, state="hidden")
-        if cursor:
+        if cursor and not (self._mouse_dentro and self.sesion.permisos.get("control")):
+            # con el mouse propio sobre la imagen se ve tu flecha, que no tiene demora:
+            # el círculo (que llega con cada imagen) se esconde para que no "tironee"
             cx, cy = ox + cursor[0] * w, oy + cursor[1] * h
             self.lienzo.coords(self.item_cursor, cx - 4, cy - 4, cx + 4, cy + 4)
             self.lienzo.itemconfigure(self.item_cursor, state="normal")
@@ -259,8 +275,94 @@ class VentanaVisor(tk.Toplevel):
         fps = (c - c0) / dt
         kbs = (b - b0) / dt / 1024
         velocidad = f"{kbs / 1024:.1f} MB/s" if kbs > 1024 else f"{kbs:.0f} KB/s"
-        self.lbl_estado.configure(text=f"{fps:.0f} fps · {velocidad}")
+        remota = self.sesion.estad_remota
+        texto = f"{fps:.0f} fps · {velocidad}"
+        if remota.get("rtt_ms"):
+            texto += f" · {remota['rtt_ms']} ms"
+        sin_imagen = ahora - self.sesion.ultimo_cuadro
+        if sin_imagen > 4 and self.sesion.activo:
+            texto = f"sin imagen hace {int(sin_imagen)} s"
+        self.lbl_estado.configure(text=texto)
         self._stats = (ahora, c, b)
+        protegida = remota.get("captura_ok") is False
+        if protegida:
+            self.lienzo.itemconfigure(self.item_texto, state="normal", fill="#ffffff",
+                                      width=max(200, self.lienzo.winfo_width() - 40),
+                                      text="La pantalla del otro equipo está protegida (pantalla de bloqueo, "
+                                           "ventana de permisos de Windows o monitor apagado).\n"
+                                           "La conexión sigue activa: la imagen vuelve sola.")
+            self.lienzo.tag_raise(self.item_texto)
+        elif self._tam_mostrado != (1, 1):
+            self.lienzo.itemconfigure(self.item_texto, state="hidden")
+        if self._diag is not None:
+            self._refrescar_diagnostico()
+
+    # ------------------------------------------------------------ diagnóstico
+    def _texto_diagnostico(self):
+        s, r = self.sesion, self.sesion.estad_remota
+        lineas = [
+            f"Puente Remoto {VERSION} · conectado a {s.nombre} (ID {s.id_remoto or '—'})",
+            "",
+            "ESTE EQUIPO (el que controla)",
+            f"  Imagen mostrada: {self._tam_mostrado[0]}×{self._tam_mostrado[1]}",
+            f"  Descomprimir: {s.decod_ms:.1f} ms por imagen · dibujar: {self._dibujo_ms:.1f} ms",
+            f"  Recibido: {s.canal.bytes_rx / 1048576:.1f} MB en {s.cuadros} imágenes",
+            "",
+            "EL OTRO EQUIPO (el controlado)",
+        ]
+        if not r:
+            lineas.append("  (todavía sin datos; si no aparecen en unos segundos, el otro equipo "
+                          "tiene una versión anterior a la 2.6)")
+        else:
+            lineas += [
+                f"  Captura de pantalla: {r.get('captura_ms', 0)} ms · preparar imagen: {r.get('prep_ms', 0)} ms",
+                f"  Calidad: {r.get('calidad')} · objetivo: {r.get('fps_obj')} imágenes por segundo",
+                f"  Demora de la red: {r.get('rtt_ms')} ms (mínima {r.get('rtt_min_ms')} ms)",
+                f"  Velocidad que entrega la red: {r.get('red_kbs')} KB/s",
+                f"  En camino: {r.get('en_vuelo')} imágenes ({r.get('en_vuelo_kb')} KB)",
+                f"  Pantalla: {'se captura bien' if r.get('captura_ok', True) else 'PROTEGIDA (bloqueo/UAC/apagada)'}",
+            ]
+            limite = []
+            if r.get("captura_ms", 0) > 35:
+                limite.append("la captura de pantalla del otro equipo es lenta")
+            if r.get("rtt_ms", 0) - r.get("rtt_min_ms", 0) > 120:
+                limite.append("la red se satura (se baja la calidad sola)")
+            if s.decod_ms + self._dibujo_ms > 30:
+                limite.append("este equipo tarda en mostrar la imagen")
+            lineas += ["", "Qué limita ahora: " + ("; ".join(limite) if limite else "nada (va bien)")]
+        return "\n".join(lineas)
+
+    def _abrir_diagnostico(self):
+        if self._diag is not None and self._diag.winfo_exists():
+            self._diag.lift()
+            return
+        v = tk.Toplevel(self)
+        v.title("Diagnóstico de la conexión")
+        v.configure(bg=T.FONDO)
+        T.poner_icono(v)
+        self._diag_txt = tk.Text(v, width=78, height=18, bg=T.TARJETA, fg=T.TEXTO, relief="flat",
+                                 font=("Consolas", 10), padx=10, pady=8)
+        self._diag_txt.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+        botones = tk.Frame(v, bg=T.FONDO)
+        botones.pack(fill="x", padx=10, pady=(0, 10))
+
+        def copiar():
+            self.clipboard_clear()
+            self.clipboard_append(self._texto_diagnostico())
+        ttk.Button(botones, text="Copiar", command=copiar).pack(side="left")
+        ttk.Button(botones, text="Cerrar", command=v.destroy).pack(side="right")
+        v.bind("<Destroy>", lambda e: setattr(self, "_diag", None) if e.widget is v else None)
+        self._diag = v
+        self._refrescar_diagnostico()
+
+    def _refrescar_diagnostico(self):
+        if self._diag is None or not self._diag.winfo_exists():
+            self._diag = None
+            return
+        self._diag_txt.configure(state="normal")
+        self._diag_txt.delete("1.0", "end")
+        self._diag_txt.insert("1.0", self._texto_diagnostico())
+        self._diag_txt.configure(state="disabled")
 
     # ------------------------------------------------------------ parámetros
     def _al_redimensionar(self, ev):
@@ -297,6 +399,14 @@ class VentanaVisor(tk.Toplevel):
         ox, oy = self._origen
         w, h = self._tam_mostrado
         return ox <= x < ox + w and oy <= y < oy + h
+
+    def _al_entrar(self, ev):
+        self._mouse_dentro = True
+        self.lienzo.focus_set()
+        self.lienzo.itemconfigure(self.item_cursor, state="hidden")
+
+    def _al_salir(self, ev):
+        self._mouse_dentro = False
 
     def _al_mover(self, ev):
         if not self._dentro(ev.x, ev.y):

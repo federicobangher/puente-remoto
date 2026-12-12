@@ -7,6 +7,7 @@ Uso:  xvfb-run -s "-screen 0 1600x1000x24" python pruebas/prueba_interfaz.py
 import os
 import socket
 import threading
+import time
 import sys
 import tempfile
 import faulthandler
@@ -171,7 +172,23 @@ def p_corte2():
             and app.visores[0].sesion.cuadros > 2, 20000, p_solo_ver, "reconectar solo")
 
 
+def p_diagnostico():
+    v = app.visores[0]
+    fin = time.monotonic() + 5
+    while not v.sesion.estad_remota and time.monotonic() < fin:
+        r.update()
+        time.sleep(0.05)
+    v._abrir_diagnostico()
+    r.update()
+    texto = v._diag_txt.get("1.0", "end")
+    if "EL OTRO EQUIPO" not in texto or "Demora de la red" not in texto:
+        falla("el diagnóstico no muestra los datos del otro equipo")
+    captura("4b_diagnostico")
+    v._diag.destroy()
+
+
 def p_solo_ver():
+    p_diagnostico()
     print("reconectado: cuadros", app.visores[0].sesion.cuadros)
     if sum(1 for t in threading.enumerate() if t.name == "video" and t.is_alive()) != 1:
         falla("quedó más de un hilo de video")

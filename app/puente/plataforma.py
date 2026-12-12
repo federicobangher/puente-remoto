@@ -285,6 +285,24 @@ def abrir_como_administrador(minimizado: bool) -> bool:
     return reiniciar_como_administrador(*extra)
 
 
+# ------------------------------------------------------------------ energía
+def mantener_despierto(activo: bool):
+    """Durante una sesión, que Windows no suspenda el equipo ni apague la
+    pantalla (si se apaga, no hay imagen que mandar). Vale para el hilo que lo
+    llama: se activa y se desactiva desde el mismo hilo."""
+    if not ES_WINDOWS:
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x1, 0x2
+        k32 = ctypes.windll.kernel32
+        k32.SetThreadExecutionState.restype = ctypes.c_uint
+        k32.SetThreadExecutionState.argtypes = [ctypes.c_uint]
+        k32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if activo else 0))
+    except Exception:
+        log.debug("No se pudo cambiar el estado de energía", exc_info=True)
+
+
 # ------------------------------------------------------------------ instancias
 def carpeta_instancias() -> str:
     base = os.environ.get("APPDATA") if ES_WINDOWS else os.path.expanduser("~/.config")

@@ -459,6 +459,109 @@ def prueba_version_24(srv):
         os.environ.pop("PUENTE_DATOS", None)
 
 
+def prueba_version_26():
+    print("K) Fluidez sostenida: control de flujo, errores y pantalla protegida")
+    import types
+    from puente import anfitrion as AN
+    from puente import pantalla as PA
+
+    # 1) uso real (ratos usando y ratos mirando) durante 10 minutos simulados:
+    #    la calidad y los cuadros por segundo no se degradan con el tiempo
+    reloj = [1000.0]
+    original_time = PA.time
+    PA.time = types.SimpleNamespace(monotonic=lambda: reloj[0])
+    try:
+        a = PA.Adaptador()
+        peor_fps, peor_q = 99, 99
+        for seg in range(600):
+            usando = (seg // 20) % 2 == 0
+            n = a.fps if usando else 1
+            for _ in range(n):
+                a.enviado(60000 if usando else 3000)
+                reloj[0] += 0.015
+                a.confirmados(1)
+                reloj[0] += 1 / n - 0.015
+            if usando and seg > 60:
+                peor_fps, peor_q = min(peor_fps, a.fps), min(peor_q, a.calidad)
+        ok(peor_fps == 30 and peor_q >= 70, f"10 minutos de uso: no se degrada (mínimo {peor_fps} fps, calidad {peor_q})")
+        # red saturada (1 MB/s): la calidad baja para mantener la fluidez, sin formar cola
+        a = PA.Adaptador()
+        capacidad, fin_enlace, pendientes, proximo = 1024 * 1024, reloj[0], [], reloj[0]
+        fps_logrados = []
+        for paso in range(int(30 / 0.002)):
+            reloj[0] += 0.002
+            while pendientes and pendientes[0] <= reloj[0]:
+                pendientes.pop(0)
+                a.confirmados(1)
+            if reloj[0] >= proximo:
+                if a.esperar_turno(0):
+                    tam = 1500 * a.calidad
+                    a.enviado(tam)
+                    fin_enlace = max(fin_enlace, reloj[0]) + tam / capacidad
+                    pendientes.append(fin_enlace + 0.005)
+                    fps_logrados.append(reloj[0])
+                    proximo = reloj[0] + 1 / a.fps
+        ultimos = [t for t in fps_logrados if t > reloj[0] - 5]
+        ok(a.calidad <= 50 and len(ultimos) / 5 >= 12 and (a.rtt - a.rtt_min) < 0.15,
+           f"red saturada: baja la calidad y mantiene la fluidez (calidad {a.calidad}, "
+           f"{len(ultimos) / 5:.0f} fps, cola {1000 * (a.rtt - a.rtt_min):.0f} ms)")
+    finally:
+        PA.time = original_time
+    # 2) control de flujo: con 3 en camino espera, y una confirmación lo libera
+    a = PA.Adaptador()
+    for _ in range(3):
+        a.enviado(1000)
+    ok(not a.esperar_turno(0.05), "con 3 imágenes en camino no manda más")
+    a.confirmados(1)
+    ok(a.esperar_turno(0.05), "al confirmarse una, sigue")
+    a.cerrar()
+    ok(not a.esperar_turno(0.05), "al cerrar la sesión no queda esperando")
+
+    # 3) un error preparando la imagen no corta la transmisión; la pantalla protegida tampoco
+    estado = {"fallar_captura": False, "errores": 0}
+
+    class CapturaRara(CapturaFalsa):
+        def capturar(self, indice):
+            if estado["fallar_captura"]:
+                raise OSError("pantalla protegida")
+            return super().capturar(indice)
+
+    class CodificadorRaro(AN.Codificador):
+        def codificar(self, img, calidad):
+            if estado["errores"] < 2:
+                estado["errores"] += 1
+                raise RuntimeError("falla de prueba")
+            return super().codificar(img, calidad)
+
+    original_cod = AN.Codificador
+    AN.Codificador = CodificadorRaro
+    cfg = nueva_cfg("k26", puerto=17500)
+    srv = Servicio(cfg, Identidad(cfg.carpeta), UIFalsa(), fabrica_captura=CapturaRara, entrada=EntradaNula())
+    srv.iniciar()
+    try:
+        cv = nueva_cfg("k26v")
+        s = cliente.conectar("127.0.0.1:17500", srv.password, cv, EquiposConocidos(os.path.join(TMP, "k26c.json")))
+        s.iniciar()
+        bucle_ack(s)
+        ok(esperar(lambda: s.cuadros > 10, 8) and estado["errores"] == 2,
+           "tras un error preparando la imagen, la transmisión sigue")
+        ok(esperar(lambda: s.estad_remota.get("rtt_ms") is not None, 5),
+           f"el visor recibe el diagnóstico del otro equipo: {s.estad_remota}")
+        estado["fallar_captura"] = True
+        ok(esperar(lambda: s.estad_remota.get("captura_ok") is False, 5), "avisa que la pantalla está protegida")
+        s.canal.sock.settimeout(4)            # sin señales de vida, esto cortaría la sesión
+        time.sleep(6)
+        ok(s.activo, "con la pantalla protegida la conexión sigue viva (señales de vida)")
+        estado["fallar_captura"] = False
+        c0 = s.cuadros
+        ok(esperar(lambda: s.cuadros > c0 + 5 and s.estad_remota.get("captura_ok") is True, 8),
+           "al desbloquearse la pantalla, la imagen vuelve sola")
+        s.cerrar()
+    finally:
+        AN.Codificador = original_cod
+        srv.detener()
+
+
 def main():
     registro.configurar(TMP, "prueba")
     print("A) Unidades")
@@ -789,6 +892,7 @@ def main():
         print("     relay:", " | ".join(salida.strip().splitlines()[-3:]))
 
     prueba_version_24(srv)
+    prueba_version_26()
     srv.detener()
     prueba_actualizacion()
     ok(registro.verificar_auditoria()[0], "auditoría íntegra al final")

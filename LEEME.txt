@@ -138,6 +138,14 @@ ACTUALIZAR Y DESINSTALAR
   Lo que fija la política aparece con 🔒 en la configuración.
 
 
+5b. SI NO VA FLUIDO
+-------------------
+  En la ventana del visor: Más > Diagnóstico de la conexión. Muestra cuánto
+  tarda la captura en el otro equipo, la demora y la velocidad de la red, la
+  calidad elegida y "Qué limita ahora". El botón Copiar deja todo listo para
+  pegarlo en un mensaje.
+
+
 6. LÍMITES (cosas de Windows)
 -----------------------------
   - Ctrl+Alt+Supr no se puede enviar (usá Ctrl+Shift+Esc del menú Más).
@@ -165,7 +173,7 @@ ACTUALIZAR Y DESINSTALAR
 
 7. PRUEBAS
 ----------
-  La carpeta "pruebas" tiene la batería automática (95 verificaciones):
+  La carpeta "pruebas" tiene la batería automática (105 verificaciones):
       %LOCALAPPDATA%\Programs\PuenteRemoto\venv\Scripts\python.exe pruebas\prueba_integral.py
 
 --------------------------------------------------------------

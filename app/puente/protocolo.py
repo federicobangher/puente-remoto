@@ -52,6 +52,7 @@ T_ARCH_RESULT = b"R"
 T_PERMISOS = b"X"
 T_AVISO = b"N"           # anfitrión -> visor: estado (p. ej. control bloqueado por Windows)
 T_LATIDO = b"h"
+T_ESTADISTICAS = b"Z"     # anfitrión -> visor: cómo va la transmisión (diagnóstico)
 T_SALIR = b"Q"
 
 

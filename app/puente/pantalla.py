@@ -5,7 +5,9 @@ import logging
 import math
 import os
 import struct
+import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -125,7 +127,8 @@ class Escalador:
                 Y1 = min(tam[1], math.ceil((y + rh) * fy) + 1)
                 if X1 <= X0 or Y1 <= Y0:
                     continue
-                trozo = img.resize((X1 - X0, Y1 - Y0), Image.BILINEAR, box=(X0 / fx, Y0 / fy, X1 / fx, Y1 / fy))
+                caja = (X0 / fx, Y0 / fy, min(float(w), X1 / fx), min(float(h), Y1 / fy))
+                trozo = img.resize((X1 - X0, Y1 - Y0), Image.BILINEAR, box=caja)
                 self.escalada.paste(trozo, (X0, Y0))
         if self.anterior is None or self.anterior.shape != arr.shape:
             self.anterior = arr.copy()
@@ -246,35 +249,118 @@ class Decodificador:
 
 
 class Adaptador:
-    """Ajusta calidad JPEG y cuadros por segundo según la demora real con
-    que el visor confirma los cuadros (modo Automático)."""
+    """Control de flujo y calidad (modo Automático).
 
-    def __init__(self, calidad=70, fps=24):
+    - Mide la demora real (envío -> confirmación) y su mínimo (la demora de la
+      red sin cola), y la velocidad que la red realmente entrega.
+    - Deja salir un cuadro nuevo sólo si lo que está "en camino" entra en
+      ~0,1 s de esa velocidad: así no se forman colas que retrasan el mouse
+      (el problema típico de un Wi-Fi: anda bien un rato y después se traba).
+    - Si se forma cola baja primero la calidad y después los cuadros por
+      segundo; cuando sobra red, sube despacio (cada 3 s) para no oscilar.
+    """
+
+    MAX_EN_VUELO = 3
+    MIN_BYTES_EN_VUELO = 96 * 1024
+
+    def __init__(self, calidad=65, fps=24):
         self.calidad, self.fps = calidad, fps
-        self.min_q, self.max_q, self.min_fps, self.max_fps = 35, 82, 10, 30
-        self._enviados = []
-        self._demora = None
+        self.min_q, self.max_q, self.min_fps, self.max_fps = 35, 80, 10, 30
+        self._cond = threading.Condition()
+        self._vuelo = deque()                 # (momento de envío, bytes)
+        self._bytes_vuelo = 0
+        self.rtt = None                       # demora media (s)
+        self.rtt_min = None
+        self._muestras_tasa = deque()         # (momento, bytes/s)
         self._ultimo_ajuste = time.monotonic()
+        self._acks_periodo = 0
+        self._holgura = 0
+        self._esperas = 0                     # veces que hubo que esperar turno (red al límite)
+        self._cerrado = False
 
-    def enviado(self):
-        self._enviados.append(time.monotonic())
-        if len(self._enviados) > 64:
-            del self._enviados[:-64]
+    # ---------------------------------------------------------------- flujo
+    def tasa(self) -> float:
+        """Velocidad que la red entregó (máximo de los últimos 10 s, bytes/s)."""
+        return max((t for _, t in self._muestras_tasa), default=0.0)
+
+    def _puede(self) -> bool:
+        if not self._vuelo:
+            return True
+        if len(self._vuelo) >= self.MAX_EN_VUELO:
+            return False
+        return self._bytes_vuelo < max(self.MIN_BYTES_EN_VUELO, self.tasa() * 0.10)
+
+    def esperar_turno(self, timeout: float) -> bool:
+        with self._cond:
+            if not self._cerrado and not self._puede():
+                self._esperas += 1
+            return self._cond.wait_for(lambda: self._cerrado or self._puede(), timeout) and not self._cerrado
+
+    def enviado(self, n_bytes: int = 0):
+        with self._cond:
+            self._vuelo.append((time.monotonic(), n_bytes))
+            self._bytes_vuelo += n_bytes
+
+    def cerrar(self):
+        with self._cond:
+            self._cerrado = True
+            self._cond.notify_all()
+
+    def en_vuelo(self):
+        with self._cond:
+            return len(self._vuelo), self._bytes_vuelo
 
     def confirmados(self, n: int):
         ahora = time.monotonic()
-        for _ in range(min(n, len(self._enviados))):
-            d = ahora - self._enviados.pop(0)
-            self._demora = d if self._demora is None else 0.8 * self._demora + 0.2 * d
-        if ahora - self._ultimo_ajuste >= 1.0 and self._demora is not None:
-            self._ultimo_ajuste = ahora
-            if self._demora > 0.30:
-                self.calidad = max(self.min_q, self.calidad - 8)
+        with self._cond:
+            for _ in range(min(n, len(self._vuelo))):
+                t, b = self._vuelo.popleft()
+                self._bytes_vuelo -= b
+                d = max(0.0005, ahora - t)
+                self.rtt = d if self.rtt is None else 0.85 * self.rtt + 0.15 * d
+                self.rtt_min = d if self.rtt_min is None else min(self.rtt_min * 1.002 + 0.00001, d)
+                transferencia = d - (self.rtt_min or 0)
+                if b >= 16 * 1024 and transferencia > 0.002:
+                    self._muestras_tasa.append((ahora, b / transferencia))
+                self._acks_periodo += 1
+            while self._muestras_tasa and ahora - self._muestras_tasa[0][0] > 10:
+                self._muestras_tasa.popleft()
+            self._cond.notify_all()
+            if ahora - self._ultimo_ajuste >= 1.0:
+                self._ajustar(ahora)
+
+    # ---------------------------------------------------------------- calidad
+    def _ajustar(self, ahora):
+        self._ultimo_ajuste = ahora
+        acks, self._acks_periodo = self._acks_periodo, 0
+        esperas, self._esperas = self._esperas, 0
+        if self.rtt is None or acks < 2:
+            return                             # pantalla quieta: no hay datos para decidir
+        cola = self.rtt - (self.rtt_min or 0)
+        # la red es el límite: hubo que esperar turno y no se llega a los cuadros pedidos
+        al_limite = esperas >= 2 and acks < 0.8 * self.fps
+        if cola > 0.12 or self.rtt > 0.35 or al_limite:
+            self._holgura = 0
+            if self.calidad > self.min_q:
+                self.calidad = max(self.min_q, self.calidad - 6)
+            else:
                 self.fps = max(self.min_fps, self.fps - 3)
-            elif self._demora < 0.15:
-                self.fps = min(self.max_fps, self.fps + 3)       # primero fluidez, después calidad
-                if self.fps >= self.max_fps:
-                    self.calidad = min(self.max_q, self.calidad + 4)
+        elif cola < 0.04:
+            self._holgura += 1
+            if self._holgura >= 3:
+                self._holgura = 0
+                if self.fps < self.max_fps:
+                    self.fps = min(self.max_fps, self.fps + 3)
+                elif self.calidad < self.max_q:
+                    self.calidad = min(self.max_q, self.calidad + 3)
+        else:
+            self._holgura = 0
+
+    def estado(self) -> dict:
+        n, b = self.en_vuelo()
+        return {"calidad": self.calidad, "fps_obj": self.fps,
+                "rtt_ms": round((self.rtt or 0) * 1000), "rtt_min_ms": round((self.rtt_min or 0) * 1000),
+                "red_kbs": round(self.tasa() / 1024), "en_vuelo": n, "en_vuelo_kb": b // 1024}
 
 
 class Captura:

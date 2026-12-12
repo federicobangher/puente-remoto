@@ -1,6 +1,35 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.6.0  (diciembre 2026) - Fluido también después de un rato
+  - Corregida la causa de que "se corte después de un ratito": el equipo
+    controlado anotaba cada imagen DESPUÉS de mandarla y, a veces, la
+    confirmación llegaba antes. Desde ahí la demora medida quedaba corrida y,
+    tras un rato con la pantalla quieta, el modo Automático creía que la red
+    tardaba 1 segundo (tardaba 15 ms) y bajaba solo a calidad 35 y 10 imágenes
+    por segundo. Ahora se anota antes de mandar.
+  - Control de flujo nuevo: mide la velocidad real de la red y la demora, y
+    sólo deja "en camino" lo que la red entrega en ~0,1 s. No se forman colas
+    (lo típico de un Wi-Fi que anda bien un rato y después se traba).
+    En una red lenta simulada (1,2 MB/s): antes 24 imágenes/s con ~85 ms de
+    demora; ahora 30 imágenes/s con ~10 ms.
+  - Si la red no alcanza, baja primero la calidad y después las imágenes por
+    segundo; cuando sobra, sube despacio (cada 3 s) para no oscilar.
+  - La transmisión de imagen ya no puede caerse por un error: lo registra,
+    se reinicia sola y sigue.
+  - Pantalla protegida (bloqueo de Windows, ventana de permisos o monitor
+    apagado): la conexión sigue viva y el visor lo explica; antes, a los 30 s
+    se cortaba.
+  - Durante una sesión el equipo controlado no se suspende ni apaga la
+    pantalla.
+  - Mientras movés tu mouse sobre la imagen se ve tu flecha (sin demora) y se
+    esconde el círculo rojo, que llegaba con cada imagen y parecía "tironear".
+  - Nuevo: Más > Diagnóstico de la conexión (este equipo y el otro: captura,
+    demora, velocidad de la red, calidad y qué está limitando), con botón
+    Copiar. Cada minuto queda también en el registro.
+  - 105 pruebas automáticas (antes 95): 10 minutos de uso simulado sin
+    degradarse, red saturada, errores y pantalla protegida.
+
 2.5.0  (diciembre 2026) - Más fluido
   - El equipo que controla confirma cada imagen apenas le llega (antes,
     recién después de dibujarla): el otro equipo ya prepara la siguiente

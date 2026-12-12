@@ -10,11 +10,10 @@ import time
 
 from . import protocolo as P
 from .pantalla import Adaptador, Captura, Codificador, Escalador, empaquetar_cuadro
-from .plataforma import carpeta_recibidos, crear_entrada, espacio_libre
+from .plataforma import carpeta_recibidos, crear_entrada, espacio_libre, mantener_despierto
 from .registro import auditar
 
 log = logging.getLogger("puente.anfitrion")
-EN_VUELO = 3              # cuadros enviados sin confirmar (el visor confirma al recibirlos)
 LATIDO_CADA = 2.0
 MONITOR_POR_DEFECTO = [{"left": 0, "top": 0, "width": 1920, "height": 1080},
                        {"left": 0, "top": 0, "width": 1920, "height": 1080}]
@@ -61,9 +60,10 @@ class SesionAnfitrion:
         self.params = {"monitor": 1, "max_w": 1280, "max_h": 720, "calidad": 0, "fps": 24}
         self._version_params = 0
         self._lock = threading.Lock()
-        self._vuelo = threading.Semaphore(EN_VUELO)
         self._adaptador = Adaptador()
         self._despertar = threading.Event()     # hay entrada del visor: capturar ya
+        self.estadisticas = {}
+        self._ultimo_registro_estad = 0.0
         self.monitores = MONITOR_POR_DEFECTO
         self._teclas_abajo, self._botones_abajo = set(), set()
         self._archivo = None
@@ -185,8 +185,7 @@ class SesionAnfitrion:
         else:
             self.canal.cerrar()
         self._cerrar_archivo(borrar=True)
-        for _ in range(EN_VUELO):
-            self._vuelo.release()
+        self._adaptador.cerrar()
         if era_activa:
             dur = int(time.time() - (self.inicio or time.time()))
             auditar("sesion_fin", origen=self.origen, visor=self.nombre_visor, id_visor=self.id_visor,
@@ -209,62 +208,124 @@ class SesionAnfitrion:
 
     # ================================================================ video
     def _bucle_video(self):
+        """Captura, achica, comprime y envía. Nunca se cae: si algo falla, lo
+        registra, reinicia lo necesario y sigue (y avisa al visor)."""
+        mantener_despierto(True)
         cap, cod, esc, version = None, Codificador(), Escalador(), -1
         ultimo_envio, ultimo_cursor = 0.0, None
-        while self.activo:
-            if not self._vuelo.acquire(timeout=1.0):
-                continue
-            if not self.activo:
-                break
-            self._revisar_inactividad()
-            self._revisar_bloqueo()
-            inicio = time.monotonic()
-            with self._lock:
-                prm = dict(self.params)
-                if version != self._version_params:
-                    version = self._version_params
+        tiempos = {"captura": 0.0, "prep": 0.0}
+        ultima_estad = 0.0                    # la primera sale con la primera imagen
+        captura_ok, errores_seguidos = True, 0
+        try:
+            while self.activo:
+                if not self._adaptador.esperar_turno(1.0):
+                    self._latido_si_hace_falta(ultimo_envio)
+                    continue
+                if not self.activo:
+                    break
+                self._revisar_inactividad()
+                self._revisar_bloqueo()
+                inicio = time.monotonic()
+                with self._lock:
+                    prm = dict(self.params)
+                    if version != self._version_params:
+                        version = self._version_params
+                        cod.reiniciar()
+                        esc.reiniciar()
+                auto = prm["calidad"] == 0
+                calidad = self._adaptador.calidad if auto else prm["calidad"]
+                fps = self._adaptador.fps if auto else prm["fps"]
+                try:
+                    if cap is None:
+                        cap = self.fabrica_captura()
+                        mons = cap.monitores()
+                        if len(mons) >= 2:
+                            self.monitores = mons
+                    img = cap.capturar(prm["monitor"])
+                except Exception:
+                    # pantalla bloqueada, ventana de UAC, monitor apagado...: se reintenta,
+                    # pero el visor sigue recibiendo señales de vida (si no, se cortaría)
+                    log.debug("Captura fallida (pantalla protegida); reintento", exc_info=True)
+                    if cap:
+                        cap.cerrar()
+                    cap = None
+                    if captura_ok:
+                        captura_ok = False
+                        self._enviar_estadisticas(tiempos, captura_ok)
+                    ultimo_envio = self._latido_si_hace_falta(ultimo_envio)
+                    time.sleep(0.5)
+                    continue
+                t_cap = time.monotonic() - inicio
+                try:
+                    img = esc.escalar(img, prm["max_w"], prm["max_h"])
+                    rects, completo = cod.codificar(img, calidad)
+                    cursor = self._cursor_normalizado(prm["monitor"])
+                except Exception:
+                    errores_seguidos += 1
+                    log.exception("Error preparando la imagen (%s seguidos); se reinicia", errores_seguidos)
                     cod.reiniciar()
                     esc.reiniciar()
-            auto = prm["calidad"] == 0
-            calidad = self._adaptador.calidad if auto else prm["calidad"]
-            fps = self._adaptador.fps if auto else prm["fps"]
+                    if cap:
+                        cap.cerrar()
+                    cap = None
+                    time.sleep(min(2.0, 0.1 * errores_seguidos))
+                    continue
+                errores_seguidos = 0
+                if not captura_ok:
+                    captura_ok = True
+                    self._enviar_estadisticas(tiempos, captura_ok)
+                ahora = time.monotonic()
+                tiempos["captura"] = 0.9 * tiempos["captura"] + 0.1 * t_cap
+                tiempos["prep"] = 0.9 * tiempos["prep"] + 0.1 * (ahora - inicio - t_cap)
+                if ahora - ultima_estad >= 2.0:
+                    ultima_estad = ahora
+                    self._enviar_estadisticas(tiempos, captura_ok)
+                if not rects and cursor == ultimo_cursor and ahora - ultimo_envio < LATIDO_CADA:
+                    self._esperar(1.0 / max(1, fps))
+                    continue
+                cuadro = empaquetar_cuadro(img.width, img.height, rects, completo, cursor)
+                # se anota ANTES de enviar: si la confirmación llegara antes de anotarlo,
+                # la demora medida quedaría corrida para siempre (y bajaría la calidad sola)
+                self._adaptador.enviado(len(cuadro))
+                try:
+                    self.canal.enviar(P.T_CUADRO, cuadro)
+                except (OSError, P.ErrorProtocolo):
+                    if self.activo:
+                        self.corte_de_red = True
+                    self.terminar("Se perdió la conexión", avisar=False)
+                    break
+                self.cuadros += 1
+                ultimo_envio, ultimo_cursor = ahora, cursor
+                self._esperar(1.0 / max(1, fps) - (time.monotonic() - inicio))
+        except Exception:
+            log.exception("Error inesperado en el envío de imagen")
+            self.terminar("Error interno al enviar la imagen (ver registro)", reconectar=True)
+        finally:
+            if cap:
+                cap.cerrar()
+            mantener_despierto(False)
+
+    def _latido_si_hace_falta(self, ultimo_envio):
+        ahora = time.monotonic()
+        if ahora - ultimo_envio >= LATIDO_CADA:
             try:
-                if cap is None:
-                    cap = self.fabrica_captura()
-                    mons = cap.monitores()
-                    if len(mons) >= 2:
-                        self.monitores = mons
-                img = cap.capturar(prm["monitor"])
-            except Exception:
-                log.debug("Captura fallida (pantalla bloqueada/UAC); reintento", exc_info=True)
-                if cap:
-                    cap.cerrar()
-                cap = None
-                self._vuelo.release()
-                time.sleep(0.5)
-                continue
-            img = esc.escalar(img, prm["max_w"], prm["max_h"])
-            rects, completo = cod.codificar(img, calidad)
-            cursor = self._cursor_normalizado(prm["monitor"])
-            ahora = time.monotonic()
-            if not rects and cursor == ultimo_cursor and ahora - ultimo_envio < LATIDO_CADA:
-                self._vuelo.release()
-                self._esperar(1.0 / max(1, fps))
-                continue
-            try:
-                self.canal.enviar(P.T_CUADRO, empaquetar_cuadro(img.width, img.height, rects,
-                                                                 completo, cursor))
-                self._adaptador.enviado()
+                self.canal.enviar(P.T_LATIDO)
             except (OSError, P.ErrorProtocolo):
-                if self.activo:
-                    self.corte_de_red = True
-                self.terminar("Se perdió la conexión", avisar=False)
-                break
-            self.cuadros += 1
-            ultimo_envio, ultimo_cursor = ahora, cursor
-            self._esperar(1.0 / max(1, fps) - (time.monotonic() - inicio))
-        if cap:
-            cap.cerrar()
+                pass
+            return ahora
+        return ultimo_envio
+
+    def _enviar_estadisticas(self, tiempos, captura_ok):
+        datos = dict(self._adaptador.estado(), captura_ms=round(tiempos["captura"] * 1000, 1),
+                     prep_ms=round(tiempos["prep"] * 1000, 1), captura_ok=captura_ok, cuadros=self.cuadros)
+        self.estadisticas = datos
+        try:
+            self.canal.enviar_json(P.T_ESTADISTICAS, datos)
+        except (OSError, P.ErrorProtocolo):
+            pass
+        if time.monotonic() - self._ultimo_registro_estad >= 60:
+            self._ultimo_registro_estad = time.monotonic()
+            log.info("Sesión (equipo controlado): %s", datos)
 
     def _esperar(self, segundos):
         """Espera hasta el próximo cuadro, pero si el visor mueve el mouse o hace
@@ -340,8 +401,6 @@ class SesionAnfitrion:
             elif tipo == P.T_ACK:
                 n = struct.unpack("!H", datos)[0] if len(datos) == 2 else 1
                 self._adaptador.confirmados(n)
-                for _ in range(min(n, EN_VUELO)):
-                    self._vuelo.release()
             elif tipo == P.T_PARAMS:
                 self._fijar_params(P.cargar_json(datos))
             elif tipo == P.T_PORTAPAPELES:

@@ -153,6 +153,11 @@ class SesionVisor:
         self.al_portapapeles = self.al_archivo = self.al_progreso = None
         self.al_permisos = self.al_fin = self.al_aviso = None
         self.bloqueada = False          # Windows bloquea el control en el otro equipo
+        self.estad_remota = {}          # cómo va la transmisión del otro lado (diagnóstico)
+        self.al_estadisticas = None
+        self.ultimo_cuadro = time.monotonic()
+        self.decod_ms = 0.0
+        self._ultimo_registro = time.monotonic()
         self.corte_de_red = False       # True si conviene reconectar
 
     def iniciar(self):
@@ -277,7 +282,10 @@ class SesionVisor:
             while self.activo:
                 tipo, datos = self.canal.recibir()
                 if tipo == P.T_CUADRO:
+                    t0 = time.monotonic()
                     preparado = self.decod.preparar(datos)      # descomprime sin trabar el dibujo
+                    self.decod_ms = 0.9 * self.decod_ms + 0.1 * (time.monotonic() - t0) * 1000
+                    self.ultimo_cuadro = time.monotonic()
                     with self.lock_imagen:
                         self.decod.aplicar_preparado(preparado)
                         self.nuevo = True
@@ -285,6 +293,15 @@ class SesionVisor:
                     # prepara el siguiente mientras acá se dibuja el último
                     self.enviar(P.T_ACK, b"\x00\x01")
                     self.cuadros += 1
+                elif tipo == P.T_ESTADISTICAS:
+                    r = P.cargar_json(datos)
+                    self.estad_remota = {k: v for k, v in r.items() if isinstance(v, (int, float, bool))}
+                    if time.monotonic() - self._ultimo_registro >= 60:
+                        self._ultimo_registro = time.monotonic()
+                        log.info("Sesión (visor): cuadros=%s descomprimir=%.1f ms; otro equipo: %s",
+                                 self.cuadros, self.decod_ms, self.estad_remota)
+                    if self.al_estadisticas:
+                        self.al_estadisticas(dict(self.estad_remota))
                 elif tipo == P.T_PORTAPAPELES:
                     if self.al_portapapeles and self.permisos["portapapeles"]:
                         self.al_portapapeles(datos.decode("utf-8", "replace"))

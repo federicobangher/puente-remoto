@@ -123,6 +123,24 @@ jobs:
         shell: pwsh
         run: python pruebas/prueba_integral.py
 
+      # Dato para el diagnóstico: cuánto tarda capturar y preparar la pantalla en Windows real
+      - name: Rendimiento de captura en Windows (informativo)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          python -c @"
+          import sys, time; sys.path.insert(0, 'app')
+          from puente.pantalla import Captura, Escalador, Codificador
+          c, e, k = Captura(), Escalador(), Codificador()
+          m = c.monitores(); print('Monitores:', m)
+          t = []
+          for i in range(40):
+              a = time.perf_counter(); img = c.capturar(1); b = time.perf_counter()
+              r, _ = k.codificar(e.escalar(img, 1280, 720), 65); t.append((b - a, time.perf_counter() - b))
+          t = t[5:]
+          print('Captura %.1f ms, preparar %.1f ms por imagen (%dx%d)' % (1000 * sum(x for x, _ in t) / len(t), 1000 * sum(y for _, y in t) / len(t), img.width, img.height))
+          "@
+
       # Instalación completa de verdad, como en cada PC (Windows PowerShell 5.1, como administrador)
       - name: Instalación y desinstalación reales
         shell: powershell
