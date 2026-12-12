@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
@@ -33,6 +34,9 @@ _HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 _HUELLA = re.compile(r"^[0-9a-f]{64}$")
 
 
+_RUTA = re.compile(r"^/[A-Za-z0-9._~/-]{0,64}$")
+
+
 @dataclass(frozen=True)
 class ServidorRelay:
     host: str
@@ -41,16 +45,36 @@ class ServidorRelay:
     huella: str = ""
     clave: str = ""
     nombre: str = ""
+    transporte: str = "tcp"         # "tcp" (directo) o "ws" (WebSocket seguro, p. ej. Cloudflare Tunnel)
+    ruta: str = "/puente"
 
     @property
     def texto(self) -> str:
         return self.nombre or self.host
 
 
+def desde_url(url: str, clave: str = "", nombre: str = "") -> "ServidorRelay | None":
+    """wss://host[:puerto][/ruta] -> servidor por WebSocket seguro (certificado público
+    verificado de la forma normal; el contenido igual va cifrado de punta a punta)."""
+    try:
+        u = urllib.parse.urlsplit(str(url).strip())
+        puerto = u.port or 443
+    except ValueError:
+        return None
+    host = (u.hostname or "").lower()
+    ruta = u.path or "/puente"
+    if (u.scheme != "wss" or not _HOST.match(host) or ".." in host
+            or not _RUTA.match(ruta) or u.query or u.fragment or u.username or not 1 <= puerto <= 65535):
+        return None
+    return ServidorRelay(host, puerto, True, "", str(clave)[:200], str(nombre)[:60], "ws", ruta)
+
+
 def validar(d) -> "ServidorRelay | None":
-    """Un servidor de la lista pública: TLS con huella fijada, obligatorio."""
+    """Un servidor de la lista pública: TLS con huella fijada, o wss:// (WebSocket seguro)."""
     if not isinstance(d, dict):
         return None
+    if "url" in d:
+        return desde_url(d.get("url", ""), d.get("clave", ""), d.get("nombre", ""))
     host = str(d.get("host", "")).strip().lower()
     huella = "".join(c for c in str(d.get("huella_tls", "")).lower() if c in "0123456789abcdef")
     try:
@@ -113,6 +137,9 @@ def actualizar_lista(url: str = None, timeout: float = 15):
 
 def servidores(cfg):
     """Los servidores a usar, en orden de preferencia."""
+    if cfg["relay_host"].strip().lower().startswith("wss://"):
+        srv = desde_url(cfg["relay_host"], cfg.relay_clave(), "servidor propio")
+        return [srv] if srv else []
     if cfg["relay_host"]:
         return [ServidorRelay(cfg["relay_host"].strip(), int(cfg["relay_puerto"]), bool(cfg["relay_tls"]),
                               cfg["relay_huella_tls"], cfg.relay_clave(), "servidor propio")]

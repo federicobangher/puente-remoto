@@ -7,13 +7,14 @@
 #
 # Uso (como administrador):
 #   powershell -ExecutionPolicy Bypass -File instalar_servidor_windows.ps1
-#       [-Puerto 7075] [-Clave CLAVE] [-DuckDNSDominio nombre] [-DuckDNSToken token]
+#       [-Puerto 7075] [-PuertoWS 7076] [-Clave CLAVE] [-DuckDNSDominio nombre] [-DuckDNSToken token]
 #       [-Certificado cert.pem -ClaveTLS clave_tls.pem] [-Silencioso]
 #   ... -Desinstalar
 #
 # Herramienta creada por Federico Bangher
 param(
     [int]$Puerto = 7075,
+    [int]$PuertoWS = 7076,
     [string]$Clave = '',
     [string]$DuckDNSDominio = '',
     [string]$DuckDNSToken = '',
@@ -150,6 +151,7 @@ if ($Certificado -and $ClaveTLS) {
 $conf.cert = "$Dir\cert.pem"
 $conf.clave_tls = "$Dir\clave_tls.pem"
 $conf.puerto = $Puerto
+$conf.puerto_ws = $PuertoWS      # sólo en 127.0.0.1: lo usa cloudflared (Cloudflare Tunnel)
 $conf.archivo_ids = "$Dir\ids_registrados.json"
 $conf.registro = "$Dir\registros\relay.log"
 if ($DuckDNSDominio) { $conf.duckdns_dominio = $DuckDNSDominio }
@@ -184,6 +186,13 @@ if (-not $escucha) {
     Fallar "El servidor no quedó escuchando en el puerto $Puerto (arriba está su registro)."
 }
 Bien "Funcionando en el puerto $Puerto"
+if ($PuertoWS -gt 0) {
+    if (-not (Get-NetTCPConnection -LocalPort $PuertoWS -State Listen -ErrorAction SilentlyContinue)) {
+        Get-Content "$Dir\registros\relay.log" -Tail 20 -ErrorAction SilentlyContinue
+        Fallar "El servidor no quedó escuchando en el puerto local $PuertoWS (para Cloudflare)."
+    }
+    Bien "Listo para Cloudflare Tunnel: http://localhost:$PuertoWS"
+}
 
 $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
     $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress -join ', '
@@ -195,7 +204,8 @@ Write-Host "   Clave          : $($conf.clave)"
 Write-Host "   Huella TLS     : $huella"
 if ($conf.duckdns_dominio) { Write-Host "   Nombre         : $($conf.duckdns_dominio).duckdns.org" }
 Write-Host '==============================================================' -ForegroundColor White
-Write-Host " En el router: redirigí el puerto TCP $Puerto hacia la IP de esta PC."
+Write-Host " Para internet: Cloudflare Tunnel -> servicio HTTP localhost:$PuertoWS"
+Write-Host "   (o en el router: redirigí el puerto TCP $Puerto hacia la IP de esta PC)."
 Write-Host " Registro: $Dir\registros\relay.log"
 Write-Host ''
 if (-not $Silencioso) { Read-Host 'Presioná Enter para salir' | Out-Null }

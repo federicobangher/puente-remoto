@@ -380,6 +380,176 @@ def prueba_automatico(huella_tls, cfg_a, srv):
     srv.reiniciar_red()
 
 
+def _ca_y_cert_localhost(carpeta):
+    """Autoridad de prueba + certificado para 'localhost' (imita el certificado público de Cloudflare)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    ahora = datetime.datetime.now(datetime.timezone.utc)
+    kca = ec.generate_private_key(ec.SECP256R1())
+    nca = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "CA de prueba")])
+    ca = (x509.CertificateBuilder().subject_name(nca).issuer_name(nca).public_key(kca.public_key())
+          .serial_number(x509.random_serial_number()).not_valid_before(ahora - datetime.timedelta(days=1))
+          .not_valid_after(ahora + datetime.timedelta(days=30))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
+                                       content_commitment=False, key_encipherment=False, data_encipherment=False,
+                                       key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(kca.public_key()), critical=False)
+          .sign(kca, hashes.SHA256()))
+    k = ec.generate_private_key(ec.SECP256R1())
+    cert = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]))
+            .issuer_name(nca).public_key(k.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(ahora - datetime.timedelta(days=1)).not_valid_after(ahora + datetime.timedelta(days=30))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(kca.public_key()), critical=False)
+            .sign(kca, hashes.SHA256()))
+    rca, rc, rk = (os.path.join(carpeta, n) for n in ("ca_cf.pem", "cf.pem", "cf_k.pem"))
+    with open(rca, "wb") as f:
+        f.write(ca.public_bytes(serialization.Encoding.PEM))
+    with open(rc, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(rk, "wb") as f:
+        f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()))
+    return rca, rc, rk
+
+
+class _BordeCloudflare(threading.Thread):
+    """Imita el borde de Cloudflare: recibe TLS con un certificado 'público' y pasa
+    los bytes tal cual al WebSocket local del servidor (como hace cloudflared)."""
+
+    def __init__(self, puerto, destino, cert, clave):
+        super().__init__(daemon=True)
+        import ssl
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(cert, clave)
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", puerto))
+        self.sock.listen(16)
+        self.destino = destino
+        self.activo = True
+
+    def run(self):
+        while self.activo:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._atender, args=(c,), daemon=True).start()
+
+    def _atender(self, c):
+        try:
+            t = self.ctx.wrap_socket(c, server_side=True)
+            d = socket.create_connection(self.destino)
+        except OSError:
+            c.close()
+            return
+
+        def pasar(a, b):
+            try:
+                while True:
+                    x = a.recv(65536)
+                    if not x:
+                        break
+                    b.sendall(x)
+            except OSError:
+                pass
+            for z in (a, b):
+                try:
+                    z.close()
+                except OSError:
+                    pass
+        threading.Thread(target=pasar, args=(t, d), daemon=True).start()
+        pasar(d, t)
+
+    def cerrar(self):
+        self.activo = False
+        self.sock.close()
+
+
+def prueba_cloudflare(cfg_a, srv):
+    print("N) Servidor detrás de Cloudflare Tunnel (wss://, sin abrir puertos en el módem)")
+    import ssl
+    from puente import servidores as S
+    rca, rc, rk = _ca_y_cert_localhost(TMP)
+    ids = os.path.join(TMP, "ids_cf.json")
+    proc = subprocess.Popen([sys.executable, RELAY, "--puerto", "17088", "--host", "127.0.0.1", "--clave", "secreto",
+                             "--puerto-ws", "17086", "--archivo-ids", ids],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    borde = _BordeCloudflare(17087, ("127.0.0.1", 17086), rc, rk)
+    borde.start()
+    original = ssl.create_default_context
+    ssl.create_default_context = lambda *a, **k: original(cafile=rca)   # "confiar" en la CA de prueba
+    url = "wss://localhost:17087/puente"
+    try:
+        time.sleep(1.2)
+        lista = S.interpretar(json.dumps({"servidores": [
+            {"nombre": "Cloudflare", "url": "wss://remoto.ejemplo.com.ar/puente", "clave": "k"},
+            {"url": "ws://sin.cifrar.com/puente"}, {"url": "wss://ok.com/ruta con espacio"},
+            {"url": "wss://a..b/puente"}, {"url": "https://no.es.ws/puente"}]}).encode())
+        ok(len(lista) == 1 and lista[0].transporte == "ws" and lista[0].puerto == 443 and lista[0].ruta == "/puente",
+           "la lista acepta servidores wss:// y descarta los inseguros o mal escritos")
+        from puente.red import SocketWS
+        a1, b1 = socket.socketpair()
+        trama = bytes([0x82, 5]) + b"hola\n"
+        w = SocketWS(b1, sobrante=trama + trama[:3])      # saludo pegado a la respuesta del servidor
+        w.settimeout(1)
+        a1.sendall(trama[3:])
+        ok(w.recv(100) == b"hola\n" and w.recv(100) == b"hola\n",
+           "lee el saludo aunque llegue pegado a la respuesta del WebSocket")
+        a1.close()
+        w.close()
+        cfg_a["relay_automatico"] = True
+        cfg_a["relay_host"] = url
+        cfg_a.fijar_relay_clave("secreto")
+        srv.reiniciar_red()
+        ok(esperar(lambda: srv.estado_relay[0] == "conectado", 10),
+           f"el equipo se registra a través de Cloudflare ({srv.estado_relay})")
+        cv = nueva_cfg("visor_cf", relay_host=url)
+        cv.fijar_relay_clave("secreto")
+        conocidos = EquiposConocidos(os.path.join(TMP, "cf.json"))
+        try:
+            cliente.conectar(cfg_a["id"], "mala-cla9", cv, conocidos)
+            ok(False, "contraseña mala por Cloudflare")
+        except P.ErrorProtocolo as e:
+            ok("Contraseña incorrecta" in str(e), f"el aviso de contraseña incorrecta llega entero por el túnel: {e}")
+        esperar(lambda: srv.sesion is None)
+        s = cliente.conectar(cfg_a["id"], "ClaveFija2026segura", cv, conocidos)
+        s.iniciar()
+        bucle_ack(s)
+        ok(esperar(lambda: s.cuadros > 10, 10), f"sesión sólo con el ID a través de Cloudflare ({s.cuadros} cuadros, "
+                                                f"{s.canal.bytes_rx // 1024} KB)")
+        s.cerrar()
+        ok(esperar(lambda: srv.sesion is None, 8), "la sesión se cierra en orden también por el túnel")
+        # errores claros
+        malo = nueva_cfg("visor_cf_malo", relay_host="wss://localhost:17087/otra")
+        malo.fijar_relay_clave("secreto")
+        try:
+            cliente.conectar(cfg_a["id"], "x", malo, conocidos)
+            ok(False, "ruta equivocada")
+        except P.ErrorProtocolo as e:
+            ok("404" in str(e) or "no está disponible" in str(e), f"dirección equivocada: {e}")
+        ssl.create_default_context = original
+        try:
+            cliente.conectar(cfg_a["id"], "x", cv, conocidos)
+            ok(False, "certificado no confiable")
+        except P.ErrorProtocolo as e:
+            ok("conexión segura" in str(e), "rechaza un servidor con certificado no válido (posible suplantación)")
+    finally:
+        ssl.create_default_context = original
+        cfg_a["relay_host"] = ""
+        cfg_a["relay_automatico"] = False
+        srv.reiniciar_red()
+        borde.cerrar()
+        proc.terminate()
+        salida = proc.communicate(timeout=5)[0].decode(errors="replace")
+        print("     relay:", " | ".join(salida.strip().splitlines()[-2:]))
+
+
 def prueba_version_24(srv):
     cfg_a = srv.cfg
     print("J) Errores de conexión claros, copias duplicadas y tareas de administrador")
@@ -998,6 +1168,7 @@ def main():
         salida = proc.communicate(timeout=5)[0].decode(errors="replace")
         print("     relay:", " | ".join(salida.strip().splitlines()[-3:]))
 
+    prueba_cloudflare(cfg_a, srv)
     prueba_version_24(srv)
     prueba_version_26()
     prueba_renovacion()

@@ -9,7 +9,7 @@ import ssl
 import threading
 import time
 
-from . import APP
+from . import APP, VERSION
 from .plataforma import puerto_exclusivo
 from .protocolo import (ConexionCerrada, ErrorProtocolo, b64, configurar_socket, de_b64,
                         enviar_linea_json, leer_linea_json)
@@ -89,7 +89,188 @@ def normalizar_huella_tls(texto: str) -> str:
     return "".join(c for c in texto.lower() if c in "0123456789abcdef")
 
 
+class SocketWS:
+    """Un socket que habla WebSocket por debajo (para servidores detrás de
+    Cloudflare Tunnel). Ofrece lo que usa el resto del programa: recv, sendall,
+    settimeout, shutdown, close y setsockopt."""
+
+    GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    MAX_TRAMA = 4 * 1024 * 1024
+
+    def __init__(self, sock, sobrante=b""):
+        self._s = sock
+        self._crudo = bytearray(sobrante)     # bytes recibidos aún sin procesar
+        self._datos = bytearray()             # contenido listo para recv()
+        self._frag = bytearray()
+        self._fin = False
+        self._lock_tx = threading.Lock()
+        self._lock_rx = threading.Lock()
+        self._cerrado_tx = False
+
+    # ---- envío
+    @staticmethod
+    def _trama(opcode: int, datos: bytes) -> bytes:
+        import os as _os
+        n = len(datos)
+        if n < 126:
+            cab = bytes([0x80 | opcode, 0x80 | n])
+        elif n < 65536:
+            cab = bytes([0x80 | opcode, 0x80 | 126]) + n.to_bytes(2, "big")
+        else:
+            cab = bytes([0x80 | opcode, 0x80 | 127]) + n.to_bytes(8, "big")
+        mascara = _os.urandom(4)
+        if n:
+            m = (mascara * (n // 4 + 1))[:n]
+            datos = (int.from_bytes(datos, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
+        return cab + mascara + datos
+
+    def _enviar_trama(self, opcode, datos=b""):
+        with self._lock_tx:
+            if self._cerrado_tx:
+                raise OSError("conexión cerrada")
+            self._s.sendall(self._trama(opcode, bytes(datos)))
+
+    def sendall(self, datos):
+        if datos:
+            self._enviar_trama(0x2, datos)
+
+    def send(self, datos):
+        self.sendall(datos)
+        return len(datos)
+
+    # ---- recepción
+    def _procesar(self):
+        """Saca del búfer crudo todas las tramas completas."""
+        while True:
+            c = self._crudo
+            if len(c) < 2:
+                return
+            b0, b1 = c[0], c[1]
+            n, pos = b1 & 0x7F, 2
+            if n == 126:
+                if len(c) < 4:
+                    return
+                n, pos = int.from_bytes(c[2:4], "big"), 4
+            elif n == 127:
+                if len(c) < 10:
+                    return
+                n, pos = int.from_bytes(c[2:10], "big"), 10
+            if b1 & 0x80 or n > self.MAX_TRAMA:
+                raise ErrorProtocolo("Respuesta inválida del servidor (WebSocket)")
+            if len(c) < pos + n:
+                return
+            datos = bytes(c[pos:pos + n])
+            del c[:pos + n]
+            opcode = b0 & 0x0F
+            if opcode == 0x8:
+                self._fin = True
+                return
+            if opcode == 0x9:
+                try:
+                    self._enviar_trama(0xA, datos[:125])
+                except OSError:
+                    pass
+            elif opcode in (0x0, 0x1, 0x2):
+                self._frag += datos
+                if b0 & 0x80:
+                    self._datos += self._frag
+                    self._frag = bytearray()
+
+    def recv(self, n):
+        with self._lock_rx:
+            self._procesar()          # puede haber tramas completas ya recibidas (p. ej. junto al saludo)
+            while not self._datos and not self._fin:
+                trozo = self._s.recv(262144)          # respeta el settimeout del socket
+                if not trozo:
+                    self._fin = True
+                    break
+                self._crudo += trozo
+                self._procesar()
+            datos = bytes(self._datos[:n])
+            del self._datos[:n]
+            return datos
+
+    # ---- resto
+    def settimeout(self, t):
+        self._s.settimeout(t)
+
+    def gettimeout(self):
+        return self._s.gettimeout()
+
+    def setsockopt(self, *a):
+        self._s.setsockopt(*a)
+
+    def getpeercert(self, *a, **k):
+        return self._s.getpeercert(*a, **k)
+
+    def shutdown(self, como):
+        try:
+            self._enviar_trama(0x8, (1000).to_bytes(2, "big"))
+        except OSError:
+            pass
+        with self._lock_tx:
+            self._cerrado_tx = True
+        if como == socket.SHUT_RDWR:
+            self._s.shutdown(como)
+
+    def close(self):
+        if not self._cerrado_tx:
+            try:
+                self.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        self._s.close()
+
+
+def _abrir_ws(srv, espera=10):
+    """Conexión wss:// (TLS con certificado público verificado + saludo WebSocket)."""
+    import base64
+    import os as _os
+    crudo = socket.create_connection((srv.host, int(srv.puerto)), timeout=espera)
+    configurar_socket(crudo)
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        sock = ctx.wrap_socket(crudo, server_hostname=srv.host)
+    except (ssl.SSLError, OSError) as e:
+        crudo.close()
+        raise ErrorProtocolo(f"No se pudo establecer una conexión segura con el servidor ({e})")
+    clave = base64.b64encode(_os.urandom(16))
+    anfitrion = srv.host if int(srv.puerto) == 443 else f"{srv.host}:{srv.puerto}"
+    pedido = (f"GET {srv.ruta} HTTP/1.1\r\nHost: {anfitrion}\r\nUpgrade: websocket\r\n"
+              f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+              f"User-Agent: PuenteRemoto/{VERSION}\r\nSec-WebSocket-Key: ").encode() + clave + b"\r\n\r\n"
+    try:
+        sock.sendall(pedido)
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            trozo = sock.recv(4096)
+            if not trozo:
+                raise ConexionCerrada("El servidor cerró la conexión")
+            resp += trozo
+            if len(resp) > 16384:
+                raise ErrorProtocolo("Respuesta inválida del servidor")
+    except (OSError, ConexionCerrada) as e:
+        sock.close()
+        raise ErrorProtocolo(f"El servidor intermediario no respondió ({e})")
+    cab, sobrante = resp.split(b"\r\n\r\n", 1)
+    lineas = cab.decode("latin-1").split("\r\n")
+    esperado = base64.b64encode(hashlib.sha1(clave + SocketWS.GUID).digest()).decode()
+    campos = {}
+    for l in lineas[1:]:
+        if ":" in l:
+            k, v = l.split(":", 1)
+            campos[k.strip().lower()] = v.strip()
+    if " 101" not in lineas[0] or campos.get("sec-websocket-accept") != esperado:
+        sock.close()
+        estado = lineas[0][:60] if lineas else "?"
+        raise ErrorProtocolo(f"El servidor intermediario no está disponible ({estado})")
+    return SocketWS(sock, sobrante)
+
+
 def _abrir_relay(srv, espera=10):
+    if getattr(srv, "transporte", "tcp") == "ws":
+        return _abrir_ws(srv, espera)
     host, puerto, tls, huella_tls = srv.host, srv.puerto, srv.tls, srv.huella
     crudo = socket.create_connection((host, int(puerto)), timeout=espera)
     configurar_socket(crudo)

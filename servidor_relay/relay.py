@@ -303,6 +303,205 @@ class Relay:
             self._cerrar(writer)
 
 
+# ------------------------------------------------------------------ WebSocket (Cloudflare Tunnel)
+WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_MAX_TRAMA = 2 * 1024 * 1024
+WS_MAX_BUFFER = 1024 * 1024
+
+
+def _xor_mascara(datos: bytes, mascara: bytes) -> bytes:
+    if not datos:
+        return b""
+    n = len(datos)
+    m = (mascara * (n // 4 + 1))[:n]
+    return (int.from_bytes(datos, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
+
+
+class LectorWS:
+    """Lo mínimo de asyncio.StreamReader que usa el relay (read y readuntil),
+    alimentado con el contenido de las tramas WebSocket."""
+
+    def __init__(self, limite=8192):
+        self._buf = bytearray()
+        self._eof = False
+        self._cond = asyncio.Condition()
+        self._limite = limite
+
+    async def alimentar(self, datos: bytes):
+        async with self._cond:
+            while len(self._buf) > WS_MAX_BUFFER and not self._eof:
+                await self._cond.wait()
+            self._buf += datos
+            self._cond.notify_all()
+
+    async def fin(self):
+        async with self._cond:
+            self._eof = True
+            self._cond.notify_all()
+
+    async def read(self, n=-1):
+        async with self._cond:
+            while not self._buf and not self._eof:
+                await self._cond.wait()
+            if n < 0:
+                n = len(self._buf)
+            datos = bytes(self._buf[:n])
+            del self._buf[:n]
+            self._cond.notify_all()
+            return datos
+
+    async def readuntil(self, separador=b"\n"):
+        async with self._cond:
+            while True:
+                i = self._buf.find(separador)
+                if i >= 0:
+                    fin = i + len(separador)
+                    datos = bytes(self._buf[:fin])
+                    del self._buf[:fin]
+                    self._cond.notify_all()
+                    return datos
+                if len(self._buf) > self._limite:
+                    raise asyncio.LimitOverrunError("línea demasiado larga", len(self._buf))
+                if self._eof:
+                    parcial = bytes(self._buf)
+                    self._buf.clear()
+                    raise asyncio.IncompleteReadError(parcial, None)
+                await self._cond.wait()
+
+
+class EscritorWS:
+    """Lo mínimo de asyncio.StreamWriter que usa el relay, enviando tramas binarias."""
+
+    def __init__(self, writer, ip):
+        self._w = writer
+        self._ip = ip
+        self._cerrado = False
+
+    @staticmethod
+    def trama(opcode: int, datos: bytes) -> bytes:
+        n = len(datos)
+        if n < 126:
+            cab = bytes([0x80 | opcode, n])
+        elif n < 65536:
+            cab = bytes([0x80 | opcode, 126]) + n.to_bytes(2, "big")
+        else:
+            cab = bytes([0x80 | opcode, 127]) + n.to_bytes(8, "big")
+        return cab + datos
+
+    def write(self, datos: bytes):
+        if datos and not self._cerrado:
+            self._w.write(self.trama(0x2, bytes(datos)))
+
+    async def drain(self):
+        await self._w.drain()
+
+    def close(self):
+        if not self._cerrado:
+            self._cerrado = True
+            try:
+                self._w.write(self.trama(0x8, (1000).to_bytes(2, "big")))
+            except Exception:
+                pass
+        try:
+            self._w.close()
+        except Exception:
+            pass
+
+    def is_closing(self):
+        return self._cerrado or self._w.is_closing()
+
+    def get_extra_info(self, nombre, defecto=None):
+        if nombre == "peername":
+            return (self._ip, 0)
+        return self._w.get_extra_info(nombre, defecto)
+
+
+class PuertaWS:
+    """Recibe las conexiones que trae cloudflared (Cloudflare Tunnel) como WebSocket
+    en un puerto local y las entrega al relay como si fueran conexiones TCP."""
+
+    def __init__(self, relay, ruta="/puente", confiar_en_cabeceras=True):
+        self.relay = relay
+        self.ruta = ruta
+        self.confiar = confiar_en_cabeceras
+
+    async def atender(self, reader, writer):
+        try:
+            cab = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 15)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError,
+                ConnectionError, OSError):
+            writer.close()
+            return
+        lineas = cab.decode("latin-1").split("\r\n")
+        partes = lineas[0].split(" ")
+        campos = {}
+        for l in lineas[1:]:
+            if ":" in l:
+                k, v = l.split(":", 1)
+                campos[k.strip().lower()] = v.strip()
+        ruta = partes[1].split("?", 1)[0] if len(partes) > 1 else ""
+        clave_ws = campos.get("sec-websocket-key", "")
+        if (len(partes) < 3 or partes[0] != "GET" or ruta != self.ruta or
+                "websocket" not in campos.get("upgrade", "").lower() or not clave_ws):
+            cuerpo = b"Puente Remoto\n"
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: "
+                         + str(len(cuerpo)).encode() + b"\r\nConnection: close\r\n\r\n" + cuerpo)
+            try:
+                await asyncio.wait_for(writer.drain(), 5)
+            except Exception:
+                pass
+            writer.close()
+            return
+        acepta = base64.b64encode(hashlib.sha1(clave_ws.encode() + WS_GUID).digest())
+        writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                     b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + acepta + b"\r\n\r\n")
+        ip = (writer.get_extra_info("peername") or ("?",))[0]
+        if self.confiar:
+            ip = (campos.get("cf-connecting-ip") or campos.get("x-forwarded-for", "").split(",")[0].strip()
+                  or ip)[:64]
+        lector = LectorWS()
+        escritor = EscritorWS(writer, ip)
+        bomba = asyncio.ensure_future(self._bombear(reader, writer, lector))
+        try:
+            await self.relay.atender(lector, escritor)
+        finally:
+            bomba.cancel()
+            escritor.close()
+
+    async def _bombear(self, reader, writer, lector):
+        fragmentos = bytearray()
+        try:
+            while True:
+                b0, b1 = await reader.readexactly(2)
+                opcode, enmascarada, n = b0 & 0x0F, b1 & 0x80, b1 & 0x7F
+                if n == 126:
+                    n = int.from_bytes(await reader.readexactly(2), "big")
+                elif n == 127:
+                    n = int.from_bytes(await reader.readexactly(8), "big")
+                if n > WS_MAX_TRAMA or not enmascarada:
+                    break
+                mascara = await reader.readexactly(4)
+                datos = _xor_mascara(await reader.readexactly(n), mascara) if n else b""
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:                       # ping -> pong
+                    writer.write(EscritorWS.trama(0xA, datos[:125]))
+                    continue
+                if opcode == 0xA:
+                    continue
+                if opcode in (0x0, 0x1, 0x2):
+                    fragmentos += datos
+                    if len(fragmentos) > WS_MAX_TRAMA:
+                        break
+                    if b0 & 0x80:
+                        await lector.alimentar(bytes(fragmentos))
+                        fragmentos.clear()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            await lector.fin()
+
+
 async def principal(args):
     relay = Relay(args.clave, args.archivo_ids, verificar_firmas=not args.sin_firmas)
     contexto = None
@@ -318,6 +517,12 @@ async def principal(args):
     if not args.clave:
         log.warning("Sin clave: cualquiera puede usar este servidor. Usá --clave.")
     tareas = []
+    servidor_ws = None
+    if getattr(args, "puerto_ws", 0):
+        puerta = PuertaWS(relay, args.ruta_ws)
+        servidor_ws = await asyncio.start_server(puerta.atender, args.host_ws, args.puerto_ws, limit=16384)
+        log.info("WebSocket para Cloudflare Tunnel en http://%s:%s%s", args.host_ws, args.puerto_ws, args.ruta_ws)
+        tareas.append(asyncio.ensure_future(servidor_ws.serve_forever()))
     if getattr(args, "duckdns_dominio", "") and getattr(args, "duckdns_token", ""):
         tareas.append(asyncio.ensure_future(AvisoDuckDNS(args.duckdns_dominio, args.duckdns_token).bucle()))
     async with servidor:
@@ -405,6 +610,11 @@ def main():
     p.add_argument("--registro", default="", help="Archivo de registro (se rota solo)")
     p.add_argument("--duckdns-dominio", default=os.environ.get("PUENTE_DUCKDNS_DOMINIO", ""))
     p.add_argument("--duckdns-token", default=os.environ.get("PUENTE_DUCKDNS_TOKEN", ""))
+    p.add_argument("--puerto-ws", type=int, default=int(os.environ.get("PUENTE_PUERTO_WS", "0") or 0),
+                   help="Puerto local para recibir el túnel de Cloudflare como WebSocket (0 = no)")
+    p.add_argument("--host-ws", default="127.0.0.1",
+                   help="Dirección del WebSocket local (dejala en 127.0.0.1: sólo la usa cloudflared)")
+    p.add_argument("--ruta-ws", default="/puente")
     p.add_argument("--generar-certificado", action="store_true",
                    help="Crea --cert y --clave-tls si no existen, muestra la huella y sale")
     args = p.parse_args()
@@ -414,7 +624,8 @@ def main():
         for clave_json, atributo in (("clave", "clave"), ("cert", "cert"), ("clave_tls", "clave_tls"),
                                      ("puerto", "puerto"), ("archivo_ids", "archivo_ids"),
                                      ("registro", "registro"), ("duckdns_dominio", "duckdns_dominio"),
-                                     ("duckdns_token", "duckdns_token")):
+                                     ("duckdns_token", "duckdns_token"), ("puerto_ws", "puerto_ws"),
+                                     ("ruta_ws", "ruta_ws")):
             if conf.get(clave_json) not in (None, ""):
                 setattr(args, atributo, conf[clave_json])
     manejadores = [logging.StreamHandler()]
