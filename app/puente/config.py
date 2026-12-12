@@ -66,6 +66,7 @@ VALORES = {
     "desatendido_activo": False,
     "desatendido_clave": "",          # protegida (DPAPI)
     "renovar_tras_sesion": True,
+    "renovar_password_cada": "diaria",  # contraseña temporal: nunca, diaria (00:00), 12h, 6h, 1h
     "escucha_lan": True,
     "puerto": 47070,              # 7070 lo usa AnyDesk
     "relay_host": "",
@@ -87,13 +88,17 @@ VALORES = {
 }
 
 # Claves que una política puede fijar, con su tipo
+# cada cuánto se cambia sola la contraseña TEMPORAL (la fija del acceso desatendido nunca)
+RENOVACIONES = {"nunca": "Nunca", "diaria": "Todos los días a las 00:00", "12h": "Cada 12 horas",
+                "6h": "Cada 6 horas", "1h": "Cada hora"}
+
 CLAVES_POLITICA = {
     "relay_host": str, "relay_puerto": int, "relay_clave": str, "relay_tls": bool,
     "relay_huella_tls": str, "escucha_lan": bool, "puerto": int,
     "pedir_confirmacion": bool, "permitir_desatendido": bool, "permitir_archivos": bool,
     "permitir_portapapeles": bool, "permitir_control_saliente": bool,
     "inactividad_min": int, "max_archivo_mb": int, "min_largo_clave_fija": int,
-    "renovar_tras_sesion": bool, "organizacion": str,
+    "renovar_tras_sesion": bool, "renovar_password_cada": str, "organizacion": str,
     "actualizacion_automatica": bool, "permitir_actualizar": bool, "permitir_desinstalar": bool,
 }
 
@@ -174,6 +179,8 @@ class Configuracion:
                           ("max_archivo_mb", 1, 1_000_000), ("inactividad_min", 0, 24 * 60)):
             if not lo <= d[k] <= hi:
                 d[k], cambio = VALORES[k], True
+        if d["renovar_password_cada"] not in RENOVACIONES:
+            d["renovar_password_cada"] = VALORES["renovar_password_cada"]
         if d["calidad"] not in ("auto", "alta", "media", "baja"):
             d["calidad"] = "auto"
         d["libreta"] = [e for e in d["libreta"] if isinstance(e, dict) and e.get("destino")][:200]

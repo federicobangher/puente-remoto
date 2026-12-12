@@ -52,6 +52,7 @@ class App:
         self.banner = None
         self._clip_local = self._clip_remoto = None
         self._ult_clip = 0.0
+        self._ult_renovacion = 0.0
         self._conectando = False
         self._encontrados = []
         self._buscando = False
@@ -431,7 +432,8 @@ class App:
         ttk.Label(f, text=formatear_id(self.cfg["id"]), style="Grande.TLabel").pack(side="left")
         ttk.Button(f, text="Copiar", style="Chico.TButton",
                    command=lambda: self._copiar(self.cfg["id"])).pack(side="right")
-        ttk.Label(izq, text="Contraseña temporal", style="Tenue.TLabel").pack(anchor="w", pady=(12, 0))
+        self.lbl_pw_titulo = ttk.Label(izq, text="Contraseña temporal", style="Tenue.TLabel")
+        self.lbl_pw_titulo.pack(anchor="w", pady=(12, 0))
         f2 = ttk.Frame(izq, style="Tarjeta.TFrame")
         f2.pack(fill="x")
         self.lbl_pw = ttk.Label(f2, text=self.servicio.password, style="Clave.TLabel")
@@ -518,9 +520,14 @@ class App:
             pass
         except Exception:
             log.exception("Error procesando un evento de la interfaz")
+        ahora = time.monotonic()
+        if ahora - self._ult_renovacion > 15:
+            self._ult_renovacion = ahora
+            if self.servicio.revisar_renovacion():
+                self.password_cambiada()
+            self._texto_renovacion()
         s = self.servicio.sesion
         if s and s.activo:
-            ahora = time.monotonic()
             if ahora - self._ult_clip > 1.0:
                 self._ult_clip = ahora
                 self._sincronizar_portapapeles(s)
@@ -665,8 +672,28 @@ class App:
     def password_cambiada(self):
         def cambiar():
             self.lbl_pw.configure(text=self.servicio.password)
+            self._texto_renovacion()
             self.bandeja.actualizar()
         self.en_gui(cambiar)
+
+    def _texto_renovacion(self):
+        """«Contraseña temporal · cambia a las 00:00» (o cuándo cambia)."""
+        momento = self.servicio.proxima_renovacion()
+        texto = "Contraseña temporal"
+        if self.servicio.renovacion_pendiente:
+            texto += " · cambia al terminar la sesión"
+        elif momento:
+            import datetime
+            m = datetime.datetime.fromtimestamp(momento)
+            hoy = datetime.date.today()
+            if m.date() == hoy + datetime.timedelta(days=1) and m.hour == 0 and m.minute == 0:
+                texto += " · cambia esta noche a las 00:00"
+            else:
+                dia = "" if m.date() == hoy else (" de mañana" if m.date() == hoy + datetime.timedelta(days=1)
+                                                   else f" del {m:%d/%m}")
+                texto += f" · cambia a las {m:%H:%M}{dia}"
+        if self.lbl_pw_titulo.cget("text") != texto:
+            self.lbl_pw_titulo.configure(text=texto)
 
     def pedir_consentimiento(self, sesion):
         listo, resultado = threading.Event(), [False, {}]

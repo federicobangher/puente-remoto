@@ -12,6 +12,7 @@
   "permitir_portapapeles": true,
   "permitir_control_saliente": true,
   "renovar_tras_sesion": true,
+  "renovar_password_cada": "diaria",
   "inactividad_min": 30,
   "max_archivo_mb": 2048,
   "min_largo_clave_fija": 14

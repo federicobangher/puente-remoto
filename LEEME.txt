@@ -132,7 +132,8 @@ ACTUALIZAR Y DESINSTALAR
     organizacion, relay_host, relay_puerto, relay_clave, relay_tls,
     relay_huella_tls, escucha_lan, puerto, pedir_confirmacion,
     permitir_desatendido, permitir_archivos, permitir_portapapeles,
-    permitir_control_saliente, renovar_tras_sesion, inactividad_min,
+    permitir_control_saliente, renovar_tras_sesion, renovar_password_cada
+    (nunca, diaria, 12h, 6h, 1h), inactividad_min,
     max_archivo_mb, min_largo_clave_fija, actualizacion_automatica,
     permitir_actualizar, permitir_desinstalar
   Lo que fija la política aparece con 🔒 en la configuración.
@@ -173,7 +174,7 @@ ACTUALIZAR Y DESINSTALAR
 
 7. PRUEBAS
 ----------
-  La carpeta "pruebas" tiene la batería automática (105 verificaciones):
+  La carpeta "pruebas" tiene la batería automática (115 verificaciones):
       %LOCALAPPDATA%\Programs\PuenteRemoto\venv\Scripts\python.exe pruebas\prueba_integral.py
 
 --------------------------------------------------------------

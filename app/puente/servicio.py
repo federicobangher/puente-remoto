@@ -43,6 +43,8 @@ class Servicio:
         self.estado_relay = ("apagado", "")
         self.password = ""
         self._clave_temporal = None
+        self._password_desde = time.time()
+        self.renovacion_pendiente = False
         self.renovar_password()
 
     # ------------------------------------------------------------ contraseñas
@@ -50,12 +52,44 @@ class Servicio:
         """Usada al reiniciar como administrador: conserva la misma contraseña."""
         self.password = pw
         self._clave_temporal = P.derivar_clave(pw, self.cfg.sal, temporal=True)
+        # el horario de cambio sigue siendo el de la contraseña original
 
     def renovar_password(self):
         pw = nueva_password_temporal()
         clave = P.derivar_clave(pw, self.cfg.sal, temporal=True)
         self.password, self._clave_temporal = pw, clave
+        self._password_desde = time.time()
+        self.renovacion_pendiente = False
         return pw
+
+    def proxima_renovacion(self):
+        """Momento (time.time) en que la contraseña temporal se cambia sola, o None."""
+        modo = self.cfg["renovar_password_cada"]
+        if modo == "diaria":
+            import datetime
+            desde = datetime.datetime.fromtimestamp(self._password_desde)
+            medianoche = (desde + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            return medianoche.timestamp()
+        horas = {"12h": 12, "6h": 6, "1h": 1}.get(modo)
+        return self._password_desde + horas * 3600 if horas else None
+
+    def revisar_renovacion(self, ahora=None) -> bool:
+        """Cambia la contraseña temporal si ya es la hora (la contraseña fija del
+        acceso desatendido no se toca). Nunca corta una sesión: si hay una en
+        curso, o una que se cortó y puede reconectarse, espera a que termine.
+        Devuelve True si la cambió."""
+        momento = self.proxima_renovacion()
+        if momento is None or (ahora or time.time()) < momento:
+            return False
+        ocupado = (self.sesion is not None and self.sesion.activo) or self._reserva is not None
+        if self.reconexion and time.monotonic() <= self.reconexion["vence"]:
+            ocupado = True
+        if ocupado:
+            self.renovacion_pendiente = True
+            return False
+        self.renovar_password()
+        auditar("contrasena_temporal_renovada", motivo=f"programada ({self.cfg['renovar_password_cada']})")
+        return True
 
     def claves_validas(self):
         return {"temporal": self._clave_temporal, "fija": self.cfg.clave_desatendido()}

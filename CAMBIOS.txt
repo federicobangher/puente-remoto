@@ -1,6 +1,20 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.6.1  (diciembre 2026) - La contraseña temporal cambia sola todos los días
+  - La contraseña temporal (la que da el programa) se cambia sola todos los
+    días a las 00:00. Si a esa hora hay una sesión (o una que se cortó y puede
+    volver), no la corta: la cambia apenas termina. Si la PC estaba apagada o
+    suspendida, la cambia al volver.
+  - La contraseña fija del acceso desatendido NO cambia nunca, y el ID
+    tampoco (la libreta, los favoritos y el acceso desatendido siguen igual).
+  - En la ventana principal dice cuándo cambia ("cambia esta noche a las
+    00:00"). Se elige en Configuración > Seguridad: nunca, todos los días a
+    las 00:00, cada 12 horas, cada 6 horas o cada hora. También por política
+    (renovar_password_cada).
+  - Cada cambio queda en el historial de auditoría.
+  - 115 pruebas automáticas (antes 105).
+
 2.6.0  (diciembre 2026) - Fluido también después de un rato
   - Corregida la causa de que "se corte después de un ratito": el equipo
     controlado anotaba cada imagen DESPUÉS de mandarla y, a veces, la

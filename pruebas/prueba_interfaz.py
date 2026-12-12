@@ -12,6 +12,7 @@ import sys
 import tempfile
 import faulthandler
 import tkinter as tk
+from tkinter import ttk
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # La consola de Windows usa cp1252: que nunca falle un print por un carácter raro
@@ -114,6 +115,9 @@ def esperar(cond, ms_max, siguiente, nombre):
 
 
 def p_puerto():
+    app._texto_renovacion()
+    if "a las 00:00" not in app.lbl_pw_titulo.cget("text"):
+        falla(f"no muestra cuándo cambia la contraseña: {app.lbl_pw_titulo.cget('text')}")
     if app.servicio.escucha is not None:
         falla("no detectó el puerto ocupado")
     if not app.btn_reintentar.winfo_ismapped():
@@ -228,6 +232,14 @@ def p_dialogos2():
 
 def p_fin():
     captura("7_configuracion")
+    for w in r.winfo_children():
+        if isinstance(w, dialogos.VentanaConfiguracion):
+            nb = next(c for c in w.winfo_children() if isinstance(c, ttk.Notebook))
+            nb.select(1)                                   # pestaña Seguridad
+            r.update()
+            captura("7b_seguridad")
+            if w.v["renovar_password_cada"].get() != "diaria":
+                falla("la opción de cambio de contraseña no muestra el valor guardado")
     fin()
 
 

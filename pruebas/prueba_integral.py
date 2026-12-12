@@ -562,6 +562,42 @@ def prueba_version_26():
         srv.detener()
 
 
+def prueba_renovacion():
+    print("L) La contraseña temporal se cambia sola (la fija no)")
+    import datetime
+    cfg = nueva_cfg("renov", puerto=17520, desatendido_activo=True)
+    cfg.fijar_desatendido("Fija-de-prueba-2026")
+    srv = Servicio(cfg, Identidad(cfg.carpeta), UIFalsa(), fabrica_captura=CapturaFalsa, entrada=EntradaNula())
+    fija_antes, pw = cfg.clave_desatendido(), srv.password
+    m = datetime.datetime.fromtimestamp(srv.proxima_renovacion())
+    ok(cfg["renovar_password_cada"] == "diaria" and (m.hour, m.minute) == (0, 0)
+       and m.date() == datetime.date.today() + datetime.timedelta(days=1), f"por defecto: todos los días a las 00:00 ({m})")
+    ok(not srv.revisar_renovacion(), "antes de la hora no cambia")
+    ok(srv.revisar_renovacion(srv.proxima_renovacion() + 1) and srv.password != pw,
+       "a las 00:00 cambia la contraseña temporal")
+    ok(cfg.clave_desatendido() == fija_antes, "la contraseña fija del acceso desatendido no cambia")
+    # con una sesión en curso espera a que termine (no la corta)
+    pw = srv.password
+
+    class SesionActiva:
+        activo = True
+    srv.sesion = SesionActiva()
+    ok(not srv.revisar_renovacion(srv.proxima_renovacion() + 1) and srv.password == pw and srv.renovacion_pendiente,
+       "con una sesión en curso, espera a que termine")
+    srv.sesion = None
+    srv.preparar_reconexion("123456789", "visor", {"control": True})
+    ok(not srv.revisar_renovacion(srv.proxima_renovacion() + 1), "si la sesión se cortó y puede volver, también espera")
+    srv.reconexion = None
+    ok(srv.revisar_renovacion(srv.proxima_renovacion() + 1) and srv.password != pw and not srv.renovacion_pendiente,
+       "terminada la sesión, cambia")
+    cfg["renovar_password_cada"] = "6h"
+    ok(abs(srv.proxima_renovacion() - (time.time() + 6 * 3600)) < 5, "opción cada 6 horas")
+    cfg["renovar_password_cada"] = "nunca"
+    ok(srv.proxima_renovacion() is None and not srv.revisar_renovacion(time.time() + 10 ** 7), "opción nunca")
+    eventos = {e["evento"] for e in registro.leer_auditoria(1000)}
+    ok("contrasena_temporal_renovada" in eventos, "el cambio queda en el historial de auditoría")
+
+
 def main():
     registro.configurar(TMP, "prueba")
     print("A) Unidades")
@@ -893,6 +929,7 @@ def main():
 
     prueba_version_24(srv)
     prueba_version_26()
+    prueba_renovacion()
     srv.detener()
     prueba_actualizacion()
     ok(registro.verificar_auditoria()[0], "auditoría íntegra al final")

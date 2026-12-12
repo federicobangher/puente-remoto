@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .. import FIRMA, NOMBRE, VERSION, plataforma, registro
+from ..config import RENOVACIONES
 from ..protocolo import problemas_clave_fija
 from ..red import normalizar_huella_tls
 from . import tema as T
@@ -315,6 +316,8 @@ class VentanaConfiguracion(tk.Toplevel):
         s = self._pestana(nb, "Seguridad")
         self._check(s, "pedir_confirmacion", "Pedirme confirmación cuando usen la contraseña temporal")
         self._check(s, "renovar_tras_sesion", "Cambiar la contraseña temporal después de cada sesión")
+        self._opcion(s, "renovar_password_cada", "Cambiar sola la contraseña temporal (la fija del acceso "
+                     "desatendido no cambia nunca)", RENOVACIONES)
         ttk.Label(s, text="Permisos que se ofrecen por defecto al aceptar:",
                   style="Tenue.TLabel").pack(anchor="w", pady=(12, 2))
         self._check(s, "permiso_control", "Usar mouse y teclado")
@@ -373,6 +376,22 @@ class VentanaConfiguracion(tk.Toplevel):
             chk.state(["disabled"])
             chk.configure(text=texto + "  🔒")
         self.v[clave] = var
+
+    def _opcion(self, padre, clave, texto, opciones: dict):
+        """Lista desplegable: guarda la clave interna, muestra el texto."""
+        bloqueada = self.cfg.bloqueado(clave)
+        ttk.Label(padre, text=texto + ("  🔒" if bloqueada else ""), style="Tenue.TLabel").pack(anchor="w", pady=(8, 2))
+        nombres = list(opciones.values())
+        visible = tk.StringVar(value=opciones.get(self.cfg[clave], nombres[0]))
+        cb = ttk.Combobox(padre, textvariable=visible, values=nombres, state="readonly", width=30)
+        if bloqueada:
+            cb.state(["disabled"])
+        cb.pack(anchor="w")
+
+        class _Var:                                 # devuelve la clave interna al guardar
+            def get(self_inner):
+                return next((k for k, n in opciones.items() if n == visible.get()), self.cfg[clave])
+        self.v[clave] = _Var()
 
     def _texto(self, padre, clave, texto, ancho=46):
         var = tk.StringVar(value=str(self.cfg[clave]))
@@ -457,4 +476,6 @@ class VentanaConfiguracion(tk.Toplevel):
         if despues != antes or "relay_clave" in cambios:
             self.app.servicio.reiniciar_red()
         self.app.refrescar_estado()
+        if "renovar_password_cada" in cambios:
+            self.app._ult_renovacion = 0.0          # que el cartel de «cambia a las…» se actualice ya
         self.destroy()
