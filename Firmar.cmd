@@ -6,6 +6,7 @@ rem  versiones firmadas. Doble clic. La primera vez crea la clave (pide una
 rem  contrasena), guarda un respaldo y sube la clave PUBLICA al proyecto.
 rem     Firmar.cmd -Version 2.3.0       otra version
 rem     Firmar.cmd -Respaldo E:\        guarda el respaldo de la clave en E:\
+rem     Firmar.cmd -SoloLista          firma solo la lista de servidores
 rem  Herramienta creada por Federico Bangher
 rem ==========================================================================
 setlocal EnableExtensions

@@ -1,6 +1,22 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.7.2  (diciembre 2026) - Seguridad del servidor y de la lista de servidores
+  - La lista de servidores va FIRMADA con la misma clave que las versiones
+    (Firmar.cmd la firma; Firmar.cmd -SoloLista firma sólo la lista). Si el
+    programa trae claves de firma, una lista sin firma válida o más vieja
+    que la guardada se descarta: aunque alguien entrara a la cuenta de
+    GitHub, no podría mandar los equipos a un servidor suyo.
+  - Servidor (servidor_relay):
+      * corre con la cuenta limitada "Servicio local" (antes SYSTEM): sólo
+        puede leer sus archivos y escribir sus registros;
+      * el puerto 7075 queda abierto en el firewall sólo para la red local;
+      * límites contra el abuso de la entrada pública: equipos nuevos por IP
+        por día, equipos en línea por IP, conexiones simultáneas a un mismo
+        equipo, túneles en total, y tope de tráfico y de duración por
+        conexión.
+  - 142 pruebas automáticas (antes 134).
+
 2.7.1  (diciembre 2026) - Ya no se corta por internet
   - Corregido el corte "Error de conexión: [WinError 10035]" después de unos
     minutos conectado por internet. La conexión segura se usaba desde dos

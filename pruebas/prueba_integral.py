@@ -315,6 +315,32 @@ def prueba_actualizacion():
         servidor.shutdown()
 
 
+def _clave_de_firma_de_prueba():
+    """Clave RSA de prueba con el mismo formato que Firmar.cmd (claves_de_firma.txt y .firma)."""
+    import base64
+    import hashlib
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from puente import actualizacion as A
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    nums = priv.public_key().public_numbers()
+    modulo = nums.n.to_bytes(384, "big")
+    exponente = nums.e.to_bytes(3, "big")
+    ident = hashlib.sha256(modulo).hexdigest()[:16]
+    ruta = os.path.join(TMP, "claves_prueba.txt")
+    with open(ruta, "w", encoding="utf-8") as f:
+        f.write(f"{ident} {base64.b64encode(modulo).decode()} {base64.b64encode(exponente).decode()} prueba\n")
+    claves = A.claves_de_firma(ruta)
+    assert claves, "la clave de prueba no se pudo leer"
+
+    def firmar(datos, version):
+        sha = hashlib.sha256(datos).hexdigest()
+        firma = priv.sign(A.mensaje_firma("servidores.json", f"lista-{version}", sha), padding.PKCS1v15(), hashes.SHA256())
+        return (f"{A.CABECERA_FIRMA}\narchivo: servidores.json\nversion: lista-{version}\nsha256: {sha}\n"
+                f"clave: {ident}\nfirma: {base64.b64encode(firma).decode()}\n").encode()
+    return claves, firmar
+
+
 def prueba_automatico(huella_tls, cfg_a, srv):
     print("M) Conexión por internet automática (sólo con el ID, como AnyDesk)")
     import http.server
@@ -335,9 +361,14 @@ def prueba_automatico(huella_tls, cfg_a, srv):
             pass
 
         def do_GET(self):
+            cuerpo = estado.get("firma") if self.path.endswith(".firma") else estado["cuerpo"]
+            if cuerpo is None:
+                self.send_response(404)
+                self.end_headers()
+                return
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(estado["cuerpo"])
+            self.wfile.write(cuerpo)
     web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
     threading.Thread(target=web.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{web.server_port}/servidores.json"
@@ -347,6 +378,22 @@ def prueba_automatico(huella_tls, cfg_a, srv):
         estado["cuerpo"] = b"{roto"
         ok(S.actualizar_lista(url) is None and len(S.lista_guardada()) == 2,
            "si la lista llega rota, sigue con la guardada")
+        # lista FIRMADA (cuando el programa trae claves de firma)
+        claves, firmar = _clave_de_firma_de_prueba()
+        solo_bueno = json.dumps({"version": 5, "servidores": [bueno]}).encode()
+        estado["cuerpo"], estado["firma"] = solo_bueno, None
+        ok(S.actualizar_lista(url, claves=claves) is None and len(S.lista_guardada()) == 2,
+           "con claves de firma, una lista SIN firma se descarta (sigue la guardada)")
+        estado["firma"] = firmar(json.dumps({"version": 5, "servidores": [caido]}).encode(), 5)
+        ok(S.actualizar_lista(url, claves=claves) is None and len(S.lista_guardada()) == 2,
+           "una lista alterada (la firma es de otro contenido) se descarta")
+        firmada = json.dumps({"version": 6, "servidores": [caido, bueno]}).encode()
+        estado["cuerpo"], estado["firma"] = firmada, firmar(firmada, 6)
+        ok(len(S.actualizar_lista(url, claves=claves) or []) == 2, "una lista bien firmada se acepta")
+        vieja = json.dumps({"version": 4, "servidores": [bueno]}).encode()
+        estado["cuerpo"], estado["firma"] = vieja, firmar(vieja, 4)
+        ok(S.actualizar_lista(url, claves=claves) is None and len(S.lista_guardada()) == 2,
+           "una lista firmada pero más vieja que la guardada se descarta (no se puede volver atrás)")
     finally:
         web.shutdown()
     # el equipo controlado se registra solo en los servidores (uno caído)

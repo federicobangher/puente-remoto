@@ -127,3 +127,54 @@ function Publish-ClavePublica([string]$Linea, [string]$Repo) {
     if (-not $r.Ok) { throw "GitHub no aceptó la clave pública`n$($r.Texto)" }
     Write-Host "Clave pública $id agregada a $ruta. La próxima versión la trae adentro." -ForegroundColor Green
 }
+
+# Contenido de servidores.json en GitHub (bytes exactos), su SHA-256 y su número de versión.
+function Get-ListaServidores([string]$Repo) {
+    $a = Invoke-Gh @('api', "repos/$Repo/contents/servidores.json", '--jq', '.content')
+    if (-not $a.Ok) { throw "No se pudo leer servidores.json en $Repo`n$($a.Texto)" }
+    $bytes = [Convert]::FromBase64String(($a.Texto -replace '\\n', '' -replace '\s', ''))
+    $h = [Security.Cryptography.SHA256]::Create()
+    try { $sha = ([BitConverter]::ToString($h.ComputeHash($bytes)).Replace('-', '')).ToLowerInvariant() } finally { $h.Dispose() }
+    $json = [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    $n = 0
+    if ($json.PSObject.Properties.Name -contains 'version') { $n = [int]$json.version }
+    return @{ Bytes = $bytes; Sha256 = $sha; Version = "lista-$n"; Json = $json }
+}
+
+# Firma servidores.json (los equipos con claves de firma sólo aceptan la lista firmada) y sube servidores.json.firma.
+function Publish-FirmaLista($Cert, [string]$Repo, [switch]$SinPreguntar) {
+    Write-Paso 'Lista de servidores (servidores.json)'
+    $l = Get-ListaServidores $Repo
+    $anterior = Invoke-Gh @('api', "repos/$Repo/contents/servidores.json.firma", '--jq', '.sha + " " + .content')
+    $shaFirma = $null
+    if ($anterior.Ok -and $anterior.Texto.Trim()) {
+        $partes = $anterior.Texto.Trim().Split(' ', 2)
+        $shaFirma = $partes[0]
+        $texto = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($partes[1] -replace '\\n', '' -replace '\s', '')))
+        if (Test-FirmaPropia -Cert $Cert -Archivo 'servidores.json' -Version $l.Version -Sha256 $l.Sha256 -Texto $texto) {
+            Write-Host 'La lista de servidores ya está firmada con tu clave.' -ForegroundColor Green
+            return
+        }
+    }
+    Write-Host "Servidores de la lista ($($l.Version)):"
+    foreach ($s in @($l.Json.servidores)) {
+        $donde = if ($s.PSObject.Properties.Name -contains 'url') { $s.url } else { "$($s.host):$($s.puerto)" }
+        Write-Host "  - $($s.nombre): $donde"
+    }
+    Write-Host 'Firmala sólo si estos son TUS servidores (si no los reconocés, no la firmes y avisá).' -ForegroundColor Red
+    if (-not $SinPreguntar) {
+        $r = Read-Host '¿Firmar la lista de servidores? [s/N]'
+        if ($r -notmatch '^(s|si|sí|y|yes)$') { Write-Host 'No se firmó la lista.'; return }
+    }
+    $texto = New-TextoFirma -Cert $Cert -Archivo 'servidores.json' -Version $l.Version -Sha256 $l.Sha256
+    if (-not (Test-FirmaPropia -Cert $Cert -Archivo 'servidores.json' -Version $l.Version -Sha256 $l.Sha256 -Texto $texto)) {
+        throw 'La firma recién hecha de la lista no se pudo verificar.'
+    }
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($texto))
+    $args2 = @('api', '-X', 'PUT', "repos/$Repo/contents/servidores.json.firma", '-f', "message=Firma de la lista de servidores ($($l.Version))",
+               '-f', "content=$b64", '-f', 'branch=main')
+    if ($shaFirma) { $args2 += @('-f', "sha=$shaFirma") }
+    $r = Invoke-Gh $args2
+    if (-not $r.Ok) { throw "GitHub no aceptó la firma de la lista`n$($r.Texto)" }
+    Write-Host 'Lista de servidores firmada y subida (servidores.json.firma).' -ForegroundColor Green
+}

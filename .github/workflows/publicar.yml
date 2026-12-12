@@ -104,6 +104,12 @@ jobs:
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             [IO.File]::WriteAllText((Join-Path $dir 'claves.txt'), "# prueba`n$(Get-LineaClavePublica $cert)`n")
             [IO.File]::WriteAllText((Join-Path $dir 'firma.txt'), $texto, (New-Object Text.UTF8Encoding($false)))
+            $lista = [Text.Encoding]::UTF8.GetBytes('{"version": 3, "servidores": []}')
+            [IO.File]::WriteAllBytes((Join-Path $dir 'lista.json'), $lista)
+            $h = [Security.Cryptography.SHA256]::Create()
+            $shaL = ([BitConverter]::ToString($h.ComputeHash($lista)).Replace('-', '')).ToLowerInvariant()
+            $textoL = New-TextoFirma -Cert $cert -Archivo 'servidores.json' -Version 'lista-3' -Sha256 $shaL
+            [IO.File]::WriteAllText((Join-Path $dir 'lista.firma'), $textoL, (New-Object Text.UTF8Encoding($false)))
           } finally { Remove-Item -LiteralPath $cert.PSPath -DeleteKey -Force -ErrorAction SilentlyContinue }
           python -c @"
           import sys, os; sys.path.insert(0, 'app')
@@ -116,7 +122,13 @@ jobs:
           assert r is None, r
           assert A.verificar_firma(texto, 'PuenteRemoto-9.9.9.zip', '9.9.9', 'cd' * 32, claves)
           assert A.verificar_firma(texto, 'PuenteRemoto-9.9.8.zip', '9.9.9', 'ab' * 32, claves)
-          print('La firma de Windows PowerShell la acepta Puente Remoto')
+          from puente import servidores as S
+          lista = open(os.path.join(d, 'lista.json'), 'rb').read()
+          firmaL = open(os.path.join(d, 'lista.firma'), encoding='utf-8').read()
+          r = S.comprobar_firma(lista, firmaL, claves)
+          assert r is None, r
+          assert S.comprobar_firma(lista + b' ', firmaL, claves)
+          print('La firma de Windows PowerShell la acepta Puente Remoto (versiones y lista de servidores)')
           "@
 
       - name: Pruebas automáticas (Windows real)

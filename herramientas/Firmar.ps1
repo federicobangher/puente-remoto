@@ -17,6 +17,8 @@
     Firmar.cmd                      la última versión publicada
     Firmar.cmd -Version 2.6.1
     Firmar.cmd -Respaldo E:\        guarda (otra vez) el respaldo de la clave en E:\
+    Firmar.cmd -SoloLista           firma sólo la lista de servidores (servidores.json), por ejemplo
+                                    después de agregar o cambiar un servidor (subí también "version")
 
     Herramienta creada por Federico Bangher
 #>
@@ -24,7 +26,8 @@
 param(
     [string]$Version,
     [string]$Repo = 'federicobangher/puente-remoto',
-    [string]$Respaldo
+    [string]$Respaldo,
+    [switch]$SoloLista
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,6 +79,11 @@ if ($Respaldo) { Save-RespaldoClave -Cert $cert -Carpeta $Respaldo }
 Write-Paso "Clave pública en $Repo"
 Publish-ClavePublica -Linea (Get-LineaClavePublica $cert) -Repo $Repo
 
+if ($SoloLista) {
+    Publish-FirmaLista -Cert $cert -Repo $Repo
+    return
+}
+
 # --- Qué versión
 if (-not $Version) {
     $v = Invoke-Gh @('release', 'view', '--repo', $Repo, '--json', 'tagName', '--jq', '.tagName')
@@ -124,6 +132,7 @@ try {
     $u = Invoke-Gh (@('release', 'upload', $tag) + @($firmas.ToArray()) + @('--repo', $Repo, '--clobber'))
     if (-not $u.Ok) { throw "GitHub no aceptó las firmas`n$($u.Texto)" }
     Write-Paso "Listo: Puente Remoto $Version firmado. Los equipos se actualizan solos la próxima vez que busquen actualizaciones."
+    Publish-FirmaLista -Cert $cert -Repo $Repo
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
