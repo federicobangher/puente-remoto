@@ -54,6 +54,15 @@ T_AVISO = b"N"           # anfitrión -> visor: estado (p. ej. control bloqueado
 T_LATIDO = b"h"
 T_ESTADISTICAS = b"Z"     # anfitrión -> visor: cómo va la transmisión (diagnóstico)
 T_SALIR = b"Q"
+# Transferencia de archivos en las dos direcciones (2.8.0)
+T_LISTAR = b"L"            # visor -> anfitrión: {"ruta", "pedido"} ("" = Este equipo)
+T_LISTA = b"l"             # anfitrión -> visor: {"pedido", "ruta", "padre", "entradas", "error"?}
+T_MKDIR = b"M"             # visor -> anfitrión: {"ruta", "nombre", "pedido"}
+T_BAJAR = b"G"             # visor -> anfitrión: {"ruta", "pedido"}  (traer un archivo)
+T_BAJ_INICIO = b"g"        # anfitrión -> visor: {"pedido", "nombre", "tam"} o {"pedido", "error"}
+T_BAJ_DATOS = b"d"         # anfitrión -> visor: trozo del archivo
+T_BAJ_FIN = b"e"           # anfitrión -> visor: {"pedido", "sha256"}
+T_BAJ_CANCELAR = b"c"      # visor -> anfitrión: {"pedido"}
 
 
 class ErrorProtocolo(Exception):

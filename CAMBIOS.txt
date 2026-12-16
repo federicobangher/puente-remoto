@@ -1,6 +1,23 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.8.0  (diciembre 2026) - Enviar y recibir archivos (como TightVNC)
+  - Botón "Archivos" en la ventana remota: abre una ventana con este
+    equipo a la izquierda y el equipo remoto a la derecha. Se navega por
+    las carpetas de los dos lados (Escritorio, Documentos, Descargas y las
+    unidades), y con "Enviar >>" y "<< Recibir" se pasan los archivos
+    elegidos a la carpeta abierta del otro lado. También "Subir", "Nueva
+    carpeta" y "Actualizar", barra de progreso y "Cancelar".
+  - Cada archivo se verifica con SHA-256; nunca se pisa uno que ya existe
+    (queda "nombre (1).ext"); al cancelar no queda nada a medias.
+  - La imagen y el control siguen andando mientras se pasan archivos.
+  - Todo con el permiso "Transferir archivos" (antes "Recibir archivos"):
+    sin él no se puede ver ninguna carpeta ni traer nada. Queda registrado
+    en la auditoría qué se envió y qué se trajo.
+  - Con un equipo que todavía tiene una versión anterior, "Archivos" sigue
+    enviando a Descargas\Puente Remoto, como antes.
+  - 159 pruebas automáticas (antes 142).
+
 2.7.2  (diciembre 2026) - Seguridad del servidor y de la lista de servidores
   - La lista de servidores va FIRMADA con la misma clave que las versiones
     (Firmar.cmd la firma; Firmar.cmd -SoloLista firma sólo la lista). Si el

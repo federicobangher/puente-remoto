@@ -48,7 +48,7 @@ def consentimiento(app, sesion, cfg, segundos, al_responder):
     variables = {}
     textos = {"control": "Usar mi mouse y teclado (si no, sólo ve la pantalla)",
               "portapapeles": "Compartir el portapapeles",
-              "archivos": "Enviarme archivos"}
+              "archivos": "Transferir archivos (ver mis carpetas, enviarme y llevarse archivos)"}
     for clave, texto in textos.items():
         bloqueado = cfg.bloqueado(f"permiso_{clave}")
         v = tk.BooleanVar(value=bool(cfg[f"permiso_{clave}"]) and not bloqueado)
@@ -322,7 +322,7 @@ class VentanaConfiguracion(tk.Toplevel):
                   style="Tenue.TLabel").pack(anchor="w", pady=(12, 2))
         self._check(s, "permiso_control", "Usar mouse y teclado")
         self._check(s, "permiso_portapapeles", "Compartir portapapeles")
-        self._check(s, "permiso_archivos", "Recibir archivos (en Descargas\\Puente Remoto)")
+        self._check(s, "permiso_archivos", "Transferir archivos (el que controla ve las carpetas de este equipo, envía y recibe)")
         self._texto(s, "max_archivo_mb", "Tamaño máximo por archivo (MB)", ancho=10)
         self._texto(s, "inactividad_min", "Cortar sesiones sin actividad después de (minutos, 0 = nunca)", ancho=10)
 

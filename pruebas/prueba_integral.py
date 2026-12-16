@@ -341,6 +341,81 @@ def _clave_de_firma_de_prueba():
     return claves, firmar
 
 
+def _prueba_transferencia(s, srv):
+    """Ventana de transferencia: listar, crear carpeta, enviar a una carpeta elegida,
+    traer archivos del otro equipo, cancelar y nombres repetidos."""
+    import hashlib
+    from puente import archivos as AR
+    ok(s.puede_transferir(), f"el otro equipo informa su versión ({s.version_remota})")
+    remoto = os.path.join(TMP, "remoto")
+    local = os.path.join(TMP, "local")
+    os.makedirs(remoto, exist_ok=True)
+    os.makedirs(local, exist_ok=True)
+    listas, bajadas, progreso = [], [], []
+    s.al_lista = listas.append
+    s.al_bajada = lambda o, m, r: bajadas.append((o, m, r))
+    s.al_progreso_bajada = lambda n, r, t: progreso.append((n, r, t))
+
+    def pedir(funcion, *args):
+        p = funcion(*args)
+        esperar(lambda: any(x.get("pedido") == p for x in listas), 10)
+        return next((x for x in listas if x.get("pedido") == p), {})
+    r = pedir(s.listar_remoto, "")
+    ok(r.get("ruta") == "" and any(e.get("d") for e in r.get("entradas", [])),
+       f"lista 'Este equipo' del otro lado ({len(r.get('entradas', []))} lugares)")
+    r = pedir(s.crear_carpeta_remota, remoto, "..\\Fotos")
+    ok(os.path.isdir(os.path.join(remoto, "Fotos")) and any(e["n"] == "Fotos" and e["d"] for e in r["entradas"]),
+       "crea una carpeta en el otro equipo (y no deja salirse con '..')")
+    r = pedir(s.crear_carpeta_remota, remoto, "Fotos")
+    ok("Ya existe" in r.get("error", ""), f"avisa si la carpeta ya existe: {r.get('error')}")
+    # enviar a una carpeta elegida del otro equipo
+    datos = os.urandom(3_000_000)
+    origen = os.path.join(local, "informe.pdf")
+    open(origen, "wb").write(datos)
+    res = []
+    s.al_archivo = lambda o, m: res.append((o, m))
+    destino = os.path.join(remoto, "Fotos")
+    s.enviar_archivos([origen, origen], destino)
+    ok(esperar(lambda: len(res) == 2, 20) and all(o for o, _ in res), f"envía a la carpeta elegida: {res}")
+    ok(open(os.path.join(destino, "informe.pdf"), "rb").read() == datos
+       and os.path.exists(os.path.join(destino, "informe (1).pdf")),
+       "llega idéntico y no pisa el que ya estaba (queda 'informe (1).pdf')")
+    r = pedir(s.listar_remoto, destino)
+    ok(sorted(e["n"] for e in r["entradas"]) == ["informe (1).pdf", "informe.pdf"]
+       and all(e["t"] == len(datos) for e in r["entradas"]), "lista los archivos con su tamaño")
+    # traer archivos del otro equipo
+    grande = os.urandom(5_500_000)
+    open(os.path.join(remoto, "video.mp4"), "wb").write(grande)
+    s.bajar_archivos([os.path.join(remoto, "video.mp4"), os.path.join(remoto, "video.mp4")], local)
+    ok(esperar(lambda: len(bajadas) == 2, 30) and all(b[0] for b in bajadas), f"recibe del otro equipo: {bajadas}")
+    ok(open(os.path.join(local, "video.mp4"), "rb").read() == grande
+       and hashlib.sha256(open(os.path.join(local, "video (1).mp4"), "rb").read()).digest()
+       == hashlib.sha256(grande).digest(), "llega idéntico (SHA-256) y el segundo queda como 'video (1).mp4'")
+    ok(progreso and progreso[-1][1] == progreso[-1][2] == len(grande), "informa el progreso de la recepción")
+    bajadas.clear()
+    s.bajar_archivos([os.path.join(remoto, "no-existe.txt")], local)
+    ok(esperar(lambda: bajadas, 10) and not bajadas[0][0] and "no existe" in bajadas[0][1],
+       f"un archivo que no existe se explica claro: {bajadas[:1]}")
+    # cancelar a mitad de camino
+    bajadas.clear()
+    enorme = os.path.join(remoto, "enorme.bin")
+    with open(enorme, "wb") as f:
+        f.truncate(400 * 1024 * 1024)
+    s.bajar_archivos([enorme], local)
+    esperar(lambda: progreso and progreso[-1][0] == "enorme.bin", 10)
+    s.cancelar_bajada()
+    ok(esperar(lambda: bajadas, 5) and bajadas[0][1] == "Recepción cancelada", "se puede cancelar la recepción")
+    time.sleep(0.5)
+    ok(not [n for n in os.listdir(local) if n.endswith(".parte") or n.startswith("enorme")],
+       "al cancelar no queda ningún archivo a medias")
+    os.remove(enorme)
+    # la sesión sigue andando después de todo eso
+    antes = s.cuadros
+    ok(esperar(lambda: s.cuadros > antes, 8), "la imagen sigue llegando durante y después de las transferencias")
+    ok(AR.tamano_legible(2_026_291) == "1,93 MB", "tamaños como en TightVNC (1,93 MB)")
+    s.al_lista = s.al_bajada = s.al_progreso_bajada = None
+
+
 def prueba_automatico(huella_tls, cfg_a, srv):
     print("M) Conexión por internet automática (sólo con el ID, como AnyDesk)")
     import http.server
@@ -1146,6 +1221,8 @@ def main():
     if ui.archivos:
         ok(open(ui.archivos[0], "rb").read() == datos, "contenido idéntico (SHA-256)")
         os.remove(ui.archivos[0])
+    ui.archivos.clear()
+    _prueba_transferencia(s, srv)
 
     perms = []
     s.al_permisos = perms.append
@@ -1178,6 +1255,15 @@ def main():
     s2.permisos["archivos"] = True
     s2.enviar_archivos([ruta])
     ok(esperar(lambda: res2, 10) and not res2[0][0], f"archivo rechazado sin permiso: {res2}")
+    listas2 = []
+    s2.al_lista = listas2.append
+    s2.listar_remoto(TMP)
+    ok(esperar(lambda: listas2, 10) and listas2[0].get("error") and not listas2[0].get("entradas"),
+       "sin permiso no se puede ver ninguna carpeta del otro equipo")
+    bajadas2 = []
+    s2.al_bajada = lambda o, m, r: bajadas2.append((o, m))
+    s2.bajar_archivos([ruta], TMP)
+    ok(esperar(lambda: bajadas2, 10) and not bajadas2[0][0], f"sin permiso no se puede traer nada: {bajadas2}")
     s2.cerrar()
     esperar(lambda: srv.sesion is None)
     cfg_a["desatendido_activo"] = True

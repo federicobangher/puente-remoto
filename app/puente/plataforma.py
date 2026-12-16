@@ -30,7 +30,9 @@ def activar_dpi():
 
 
 _GUIDS = {"descargas": "{374DE290-123F-4565-9164-39C4925E467B}",
-          "imagenes": "{33E28130-4E1E-4676-835A-98395C3BC3BB}"}
+          "imagenes": "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+          "escritorio": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+          "documentos": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}"}
 
 
 def _carpeta_conocida(clave: str, defecto: str) -> str:

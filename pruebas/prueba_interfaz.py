@@ -201,8 +201,32 @@ def p_diagnostico():
     v._diag.destroy()
 
 
+def p_transferencia():
+    v = app.visores[0]
+    v._abrir_transferencia()
+    t = v.transferencia
+    if t is None:
+        falla("no se abrió la ventana de transferencia de archivos")
+        return
+    t.geometry("1100x620+300+200")
+    fin = time.monotonic() + 8
+    while time.monotonic() < fin and (not t.remoto.entradas and t.remoto.lbl_aviso.cget("text") in ("", "Cargando…")):
+        r.update()
+        time.sleep(0.05)
+    if not t.remoto.entradas and not t.remoto.lbl_aviso.cget("text"):
+        falla("la ventana de archivos no mostró las carpetas del otro equipo")
+    if not t.local.entradas:
+        falla("la ventana de archivos no mostró las carpetas de este equipo")
+    print("transferencia: remoto", len(t.remoto.entradas), "lugares; aviso:", t.remoto.lbl_aviso.cget("text"))
+    captura("4c_transferencia")
+    t.cerrar()
+    if v.transferencia is not None:
+        falla("la ventana de archivos no se cerró bien")
+
+
 def p_solo_ver():
     p_diagnostico()
+    p_transferencia()
     print("reconectado: cuadros", app.visores[0].sesion.cuadros)
     if sum(1 for t in threading.enumerate() if t.name == "video" and t.is_alive()) != 1:
         falla("quedó más de un hilo de video")

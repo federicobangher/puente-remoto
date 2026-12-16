@@ -9,6 +9,7 @@ import struct
 import threading
 import time
 
+from . import archivos as A
 from . import protocolo as P
 from .identidad import EquiposConocidos, huella
 from .pantalla import Decodificador
@@ -139,7 +140,9 @@ def conectar(destino: str, password: str, cfg, conocidos: EquiposConocidos,
 class SesionVisor:
     """Eventos (llegan desde hilos de red; la interfaz debe pasarlos a su hilo):
     al_portapapeles(texto), al_archivo(ok, mensaje), al_progreso(nombre, enviado, total),
-    al_permisos(dict), al_fin(motivo)."""
+    al_permisos(dict), al_fin(motivo).
+    Transferencia (2.8.0): al_lista(dict), al_bajada(ok, mensaje, ruta),
+    al_progreso_bajada(nombre, recibido, total)."""
 
     def __init__(self, canal: P.Canal, info: dict):
         self.canal = canal
@@ -170,6 +173,12 @@ class SesionVisor:
         self.decod_ms = 0.0
         self._ultimo_registro = time.monotonic()
         self.corte_de_red = False       # True si conviene reconectar
+        self.version_remota = str(info.get("version", ""))
+        self.al_lista = self.al_bajada = self.al_progreso_bajada = None
+        self._pedido = 0
+        self._bajada = None             # la bajada en curso
+        self._bajada_lista = threading.Event()
+        self._bajada_cancelar = False
 
     def iniciar(self):
         self.activo = True
@@ -246,11 +255,150 @@ class SesionVisor:
                 zona = (0, 0, img.width, img.height)
             return img.crop(zona), zona, img.size, self.decod.cursor
 
-    def enviar_archivos(self, rutas):
-        threading.Thread(target=self._enviar_archivos, args=(list(rutas),), daemon=True,
+    def puede_transferir(self) -> bool:
+        """El otro equipo entiende la transferencia en las dos direcciones (2.8.0 o más nueva)."""
+        try:
+            return tuple(int(x) for x in self.version_remota.split(".")[:3]) >= (2, 8, 0)
+        except ValueError:
+            return False
+
+    def _nuevo_pedido(self):
+        self._pedido += 1
+        return self._pedido
+
+    def listar_remoto(self, ruta: str):
+        p = self._nuevo_pedido()
+        self.enviar(P.T_LISTAR, json.dumps({"ruta": ruta, "pedido": p}).encode("utf-8"))
+        return p
+
+    def crear_carpeta_remota(self, ruta: str, nombre: str):
+        p = self._nuevo_pedido()
+        self.enviar(P.T_MKDIR, json.dumps({"ruta": ruta, "nombre": nombre, "pedido": p}).encode("utf-8"))
+        return p
+
+    def bajar_archivos(self, rutas_remotas, carpeta_local):
+        """Trae archivos del otro equipo a una carpeta de este, de a uno."""
+        self._bajada_cancelar = False
+        threading.Thread(target=self._bajar_archivos, args=(list(rutas_remotas), carpeta_local),
+                         daemon=True, name="visor-bajadas").start()
+
+    def cancelar_bajada(self):
+        self._bajada_cancelar = True
+        self.enviar(P.T_BAJ_CANCELAR, b"{}")
+        self._cerrar_bajada(False, "Recepción cancelada")
+
+    def _bajar_archivos(self, rutas, carpeta):
+        for ruta in rutas:
+            if not self.activo or self._bajada_cancelar:
+                return
+            p = self._nuevo_pedido()
+            self._bajada_lista.clear()
+            self._bajada = {"pedido": p, "carpeta": carpeta, "nombre": os.path.basename(ruta.replace("\\", "/")),
+                            "f": None, "ultimo": time.monotonic()}
+            self.enviar(P.T_BAJAR, json.dumps({"ruta": ruta, "pedido": p}).encode("utf-8"))
+            while self.activo and not self._bajada_lista.wait(1.0):
+                b = self._bajada
+                if b and time.monotonic() - b["ultimo"] > 60:
+                    self.enviar(P.T_BAJ_CANCELAR, b"{}")
+                    self._cerrar_bajada(False, f"{b['nombre']}: el otro equipo dejó de responder")
+
+    def _cerrar_bajada(self, ok, mensaje, ruta=""):
+        b, self._bajada = self._bajada, None
+        if b and b.get("f"):
+            try:
+                b["f"].close()
+            except OSError:
+                pass
+            if not ok:
+                try:
+                    os.remove(b["parte"])
+                except OSError:
+                    pass
+        self._bajada_lista.set()
+        if b is not None and self.al_bajada:
+            self.al_bajada(ok, mensaje, ruta)
+
+    def _bajada_inicio(self, r):
+        b = self._bajada
+        if not b or r.get("pedido") != b["pedido"]:
+            return
+        if r.get("error"):
+            self._cerrar_bajada(False, str(r["error"])[:300])
+            return
+        try:
+            tam = int(r.get("tam", -1))
+        except (TypeError, ValueError):
+            tam = -1
+        nombre = A.nombre_seguro(str(r.get("nombre") or b["nombre"]))
+        try:
+            from .plataforma import espacio_libre
+            if tam < 0:
+                raise OSError("tamaño inválido")
+            if espacio_libre(b["carpeta"]) < tam + 100 * 1024 * 1024:
+                self.enviar(P.T_BAJ_CANCELAR, b"{}")
+                self._cerrar_bajada(False, f"{nombre}: no hay espacio suficiente en este equipo")
+                return
+            final = A.ruta_libre(b["carpeta"], nombre)
+            b.update({"nombre": nombre, "final": final, "parte": final + ".parte", "tam": tam, "rec": 0,
+                      "sha": hashlib.sha256(), "ultimo": time.monotonic()})
+            b["f"] = open(b["parte"], "xb")
+        except OSError as e:
+            self.enviar(P.T_BAJ_CANCELAR, b"{}")
+            self._cerrar_bajada(False, f"No se pudo guardar {nombre}: {e.strerror or e}")
+            return
+        if self.al_progreso_bajada:
+            self.al_progreso_bajada(nombre, 0, tam)
+
+    def _bajada_datos(self, datos):
+        b = self._bajada
+        if not b or not b.get("f"):
+            return
+        if b["rec"] + len(datos) > b["tam"]:
+            self.enviar(P.T_BAJ_CANCELAR, b"{}")
+            self._cerrar_bajada(False, f"{b['nombre']}: llegaron más datos de los anunciados")
+            return
+        try:
+            b["f"].write(datos)
+        except OSError as e:
+            self.enviar(P.T_BAJ_CANCELAR, b"{}")
+            self._cerrar_bajada(False, f"Error al escribir {b['nombre']}: {e.strerror or e}")
+            return
+        b["sha"].update(datos)
+        b["rec"] += len(datos)
+        ahora = time.monotonic()
+        if self.al_progreso_bajada and ahora - b.get("aviso", 0) > 0.25:
+            b["aviso"] = ahora
+            self.al_progreso_bajada(b["nombre"], b["rec"], b["tam"])
+        b["ultimo"] = ahora
+
+    def _bajada_fin(self, r):
+        b = self._bajada
+        if not b or r.get("pedido") != b["pedido"] or not b.get("f"):
+            return
+        try:
+            b["f"].close()
+        except OSError:
+            pass
+        if b["rec"] != b["tam"] or r.get("sha256") != b["sha"].hexdigest():
+            self._cerrar_bajada(False, f"{b['nombre']}: llegó incompleto o dañado")
+            return
+        try:
+            os.replace(b["parte"], b["final"])
+        except OSError as e:
+            self._cerrar_bajada(False, f"No se pudo guardar {b['nombre']}: {e.strerror or e}")
+            return
+        b["f"] = None
+        auditar("archivo_recibido_del_equipo", origen=self.id_remoto or self.nombre, archivo=b["final"],
+                bytes=b["tam"], sha256=r.get("sha256"))
+        if self.al_progreso_bajada:
+            self.al_progreso_bajada(b["nombre"], b["tam"], b["tam"])
+        self._cerrar_bajada(True, os.path.basename(b["final"]), b["final"])
+
+    def enviar_archivos(self, rutas, carpeta_remota=""):
+        threading.Thread(target=self._enviar_archivos, args=(list(rutas), carpeta_remota), daemon=True,
                          name="visor-archivos").start()
 
-    def _enviar_archivos(self, rutas):
+    def _enviar_archivos(self, rutas, carpeta_remota=""):
         for ruta in rutas:
             if not self.activo:
                 return
@@ -259,8 +407,10 @@ class SesionVisor:
                 total = os.path.getsize(ruta)
                 sha = hashlib.sha256()
                 with open(ruta, "rb") as f:
-                    self._encolar_masivo(P.T_ARCH_INICIO, json.dumps(
-                        {"nombre": nombre, "tam": total}).encode("utf-8"))
+                    inicio = {"nombre": nombre, "tam": total}
+                    if carpeta_remota:
+                        inicio["carpeta"] = carpeta_remota
+                    self._encolar_masivo(P.T_ARCH_INICIO, json.dumps(inicio).encode("utf-8"))
                     enviado, ultimo_aviso = 0, 0.0
                     while self.activo and enviado < total:
                         trozo = f.read(min(TROZO_ARCHIVO, total - enviado))
@@ -316,6 +466,15 @@ class SesionVisor:
                 elif tipo == P.T_PORTAPAPELES:
                     if self.al_portapapeles and self.permisos["portapapeles"]:
                         self.al_portapapeles(datos.decode("utf-8", "replace"))
+                elif tipo == P.T_BAJ_DATOS:
+                    self._bajada_datos(datos)
+                elif tipo == P.T_BAJ_INICIO:
+                    self._bajada_inicio(P.cargar_json(datos))
+                elif tipo == P.T_BAJ_FIN:
+                    self._bajada_fin(P.cargar_json(datos))
+                elif tipo == P.T_LISTA:
+                    if self.al_lista:
+                        self.al_lista(P.cargar_json(datos))
                 elif tipo == P.T_ARCH_RESULT:
                     r = P.cargar_json(datos)
                     if self.al_archivo:
@@ -372,6 +531,8 @@ class SesionVisor:
         self.activo = False
         self.motivo_fin = motivo
         self._control.put((None, None))
+        if self._bajada:
+            self._cerrar_bajada(False, "La sesión terminó")
         if avisar:
             try:
                 self.canal.enviar_json(P.T_SALIR, {"motivo": ""})

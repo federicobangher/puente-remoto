@@ -2,12 +2,13 @@
 import hashlib
 import logging
 import os
-import re
 import socket
 import struct
 import threading
 import time
 
+from . import VERSION
+from . import archivos as A
 from . import protocolo as P
 from .pantalla import Adaptador, Captura, Codificador, Escalador, empaquetar_cuadro
 from .plataforma import carpeta_recibidos, crear_entrada, espacio_libre, mantener_despierto
@@ -19,22 +20,9 @@ MONITOR_POR_DEFECTO = [{"left": 0, "top": 0, "width": 1920, "height": 1080},
                        {"left": 0, "top": 0, "width": 1920, "height": 1080}]
 
 
-def nombre_seguro(nombre: str) -> str:
-    nombre = nombre.replace("\\", "/").split("/")[-1]
-    nombre = re.sub(r'[<>:"|?*\x00-\x1f]', "_", nombre).strip(" .")
-    base = nombre.split(".")[0].upper()
-    if not nombre or base in {"CON", "PRN", "AUX", "NUL"} or re.fullmatch(r"(COM|LPT)\d", base):
-        nombre = "archivo_" + nombre
-    return nombre[:180]
-
-
-def ruta_libre(carpeta: str, nombre: str) -> str:
-    base, ext = os.path.splitext(nombre)
-    ruta, n = os.path.join(carpeta, nombre), 1
-    while os.path.exists(ruta):
-        ruta = os.path.join(carpeta, f"{base} ({n}){ext}")
-        n += 1
-    return ruta
+nombre_seguro = A.nombre_seguro
+ruta_libre = A.ruta_libre
+TROZO_BAJADA = 256 * 1024
 
 
 class SesionAnfitrion:
@@ -67,6 +55,8 @@ class SesionAnfitrion:
         self.monitores = MONITOR_POR_DEFECTO
         self._teclas_abajo, self._botones_abajo = set(), set()
         self._archivo = None
+        self._hilo_bajada = None
+        self._bajada_cancelada = False
         self._ultima_entrada = time.monotonic()
         self.cuadros = 0
         self._terminado = False
@@ -99,7 +89,7 @@ class SesionAnfitrion:
             self.permisos = dict(permisos)
             self.monitores = self._leer_monitores()
             saludo.aceptar({"monitores": [{"w": m["width"], "h": m["height"]} for m in self.monitores],
-                            "permisos": self.permisos})
+                            "permisos": self.permisos, "version": VERSION})
         except P.ErrorAutenticacion:
             self.srv.fallo_password(self.origen)
             auditar("contrasena_incorrecta", origen=self.origen, visor=self.nombre_visor)
@@ -184,6 +174,7 @@ class SesionAnfitrion:
                              name="cierre").start()
         else:
             self.canal.cerrar()
+        self._bajada_cancelada = True
         self._cerrar_archivo(borrar=True)
         self._adaptador.cerrar()
         if era_activa:
@@ -412,6 +403,15 @@ class SesionAnfitrion:
                 self._archivo_datos(datos)
             elif tipo == P.T_ARCH_FIN:
                 self._archivo_fin(P.cargar_json(datos))
+            elif tipo in (P.T_LISTAR, P.T_MKDIR):
+                # en otro hilo: una carpeta grande o de red no frena el mouse ni el teclado
+                funcion = self._fs_listar if tipo == P.T_LISTAR else self._fs_mkdir
+                threading.Thread(target=funcion, args=(P.cargar_json(datos),), daemon=True,
+                                 name="anfitrion-carpetas").start()
+            elif tipo == P.T_BAJAR:
+                self._fs_bajar(P.cargar_json(datos))
+            elif tipo == P.T_BAJ_CANCELAR:
+                self._bajada_cancelada = True
             elif tipo == P.T_SALIR:
                 motivo = str(P.cargar_json(datos).get("motivo", ""))[:200]
                 self.motivo_fin = motivo or f"{self.nombre_visor} cerró la sesión"
@@ -498,6 +498,13 @@ class SesionAnfitrion:
             return
         try:
             carpeta = carpeta_recibidos()
+            elegida = str(info.get("carpeta") or "")
+            if elegida:
+                elegida = os.path.abspath(elegida)
+                if not os.path.isdir(elegida):
+                    self._responder_archivo(False, f"{nombre}: la carpeta de destino ya no existe")
+                    return
+                carpeta = elegida
             if espacio_libre(carpeta) < tam + 200 * 1024 * 1024:
                 self._responder_archivo(False, f"{nombre}: no hay espacio suficiente en el equipo remoto")
                 return
@@ -536,10 +543,90 @@ class SesionAnfitrion:
                 pass
             self._responder_archivo(False, f"{a['nombre']}: llegó incompleto o dañado")
             return
-        auditar("archivo_recibido", visor=self.nombre_visor, archivo=os.path.basename(a["ruta"]),
+        auditar("archivo_recibido", visor=self.nombre_visor, archivo=a["ruta"],
                 bytes=a["tam"], sha256=digest)
         self._responder_archivo(True, os.path.basename(a["ruta"]))
         self.srv.archivo_recibido(a["ruta"])
+
+    # ================================================================ carpetas y bajadas
+    def _sin_permiso_archivos(self, pedido, tipo=P.T_LISTA):
+        if self.permisos["archivos"]:
+            return False
+        try:
+            self.canal.enviar_json(tipo, {"pedido": pedido, "ruta": "", "padre": None, "entradas": [],
+                                          "error": "El equipo remoto no permite transferir archivos"})
+        except Exception:
+            pass
+        return True
+
+    def _fs_listar(self, info, error=""):
+        pedido = info.get("pedido")
+        if self._sin_permiso_archivos(pedido):
+            return
+        r = A.listar(str(info.get("ruta") or ""))
+        r["pedido"] = pedido
+        if error:
+            r["error"] = error
+        try:
+            self.canal.enviar_json(P.T_LISTA, r)
+        except Exception:
+            pass
+
+    def _fs_mkdir(self, info):
+        if self._sin_permiso_archivos(info.get("pedido")):
+            return
+        ruta = str(info.get("ruta") or "")
+        error = A.crear_carpeta(ruta, str(info.get("nombre") or ""))
+        if not error:
+            auditar("carpeta_creada", visor=self.nombre_visor,
+                    carpeta=os.path.join(ruta, A.nombre_seguro(str(info.get("nombre")))))
+        self._fs_listar({"ruta": ruta, "pedido": info.get("pedido")}, error)
+
+    def _fs_bajar(self, info):
+        """El visor pide un archivo de este equipo: se manda en otro hilo, así la
+        imagen y el control siguen andando mientras tanto."""
+        pedido = info.get("pedido")
+        if self._sin_permiso_archivos(pedido, P.T_BAJ_INICIO):
+            return
+        self._bajada_cancelada = True                   # corta una bajada anterior, si había
+        if self._hilo_bajada and self._hilo_bajada.is_alive():
+            self._hilo_bajada.join(5)
+        self._bajada_cancelada = False
+        self._hilo_bajada = threading.Thread(target=self._mandar_archivo, daemon=True, name="anfitrion-bajada",
+                                             args=(str(info.get("ruta") or ""), pedido))
+        self._hilo_bajada.start()
+
+    def _mandar_archivo(self, ruta, pedido):
+        nombre = os.path.basename(ruta) or "archivo"
+        try:
+            ruta = os.path.abspath(ruta)
+            if not os.path.isfile(ruta):
+                raise OSError(f"{nombre} no existe o es una carpeta")
+            tam = os.path.getsize(ruta)
+            sha = hashlib.sha256()
+            with open(ruta, "rb") as f:
+                self.canal.enviar_json(P.T_BAJ_INICIO, {"pedido": pedido, "nombre": nombre, "tam": tam})
+                enviado = 0
+                while enviado < tam:
+                    if self._bajada_cancelada or not self.activo:
+                        return
+                    trozo = f.read(min(TROZO_BAJADA, tam - enviado))
+                    if not trozo:
+                        break
+                    sha.update(trozo)
+                    self.canal.enviar(P.T_BAJ_DATOS, trozo)
+                    enviado += len(trozo)
+            self.canal.enviar_json(P.T_BAJ_FIN, {"pedido": pedido, "sha256": sha.hexdigest()})
+            auditar("archivo_enviado_al_visor", visor=self.nombre_visor, archivo=ruta, bytes=tam,
+                    sha256=sha.hexdigest())
+        except OSError as e:
+            try:
+                self.canal.enviar_json(P.T_BAJ_INICIO, {"pedido": pedido, "nombre": nombre,
+                                                        "error": f"No se pudo leer {nombre}: {e.strerror or e}"})
+            except Exception:
+                pass
+        except Exception:
+            log.debug("Bajada interrumpida", exc_info=True)
 
     def _cerrar_archivo(self, borrar):
         a, self._archivo = self._archivo, None

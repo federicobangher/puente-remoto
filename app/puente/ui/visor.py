@@ -13,6 +13,7 @@ from .. import VERSION
 from ..pantalla import CALIDADES
 from ..plataforma import abrir_carpeta, carpeta_capturas
 from . import tema as T
+from .transferencia import VentanaTransferencia
 
 log = logging.getLogger("puente.visor")
 NOMBRES_CALIDAD = {"auto": "Automática", "alta": "Alta", "media": "Media", "baja": "Baja"}
@@ -85,6 +86,7 @@ class VentanaVisor(tk.Toplevel):
         self._clip_local = self._leer_clip()
         self._clip_remoto = None
         self._ult_clip = 0
+        self.transferencia = None
         self._construir()
         sesion.al_permisos = lambda p: self._cola.put(lambda: self._aplicar_permisos(p))
         sesion.al_aviso = lambda a: self._cola.put(lambda: self._aplicar_aviso(a))
@@ -145,8 +147,8 @@ class VentanaVisor(tk.Toplevel):
         self._menu = menu
         mb["menu"] = menu
         mb.pack(side="left", padx=4)
-        self.btn_archivos = ttk.Button(barra, text="Enviar archivos", style="Barra.TButton",
-                                       command=self._elegir_archivos)
+        self.btn_archivos = ttk.Button(barra, text="Archivos", style="Barra.TButton",
+                                       command=self._abrir_transferencia)
         self.btn_archivos.pack(side="left", padx=4)
         self.btn_pc = ttk.Button(barra, text="Completa", style="Barra.TButton",
                                  command=self._alternar_pantalla_completa)
@@ -498,6 +500,8 @@ class VentanaVisor(tk.Toplevel):
 
     def _aplicar_permisos(self, p):
         self.btn_archivos.state(["!disabled"] if p["archivos"] else ["disabled"])
+        if self.transferencia is not None:
+            self.transferencia.permisos(p)
         self._menu.entryconfigure(2, state="normal" if p["portapapeles"] else "disabled")
         if p["control"]:
             self.lbl_modo.pack_forget()
@@ -531,6 +535,22 @@ class VentanaVisor(tk.Toplevel):
         self.lbl_progreso.bind("<Button-1>", lambda e: carpeta and abrir_carpeta(carpeta))
         self.after(6000, lambda: self.marco_progreso.winfo_exists() and self.marco_progreso.pack_forget())
 
+    def _abrir_transferencia(self):
+        """Ventana para enviar y recibir archivos (como la de TightVNC)."""
+        if not self.sesion.puede_transferir():
+            messagebox.showinfo(
+                "Puente Remoto", "El otro equipo tiene una versión anterior de Puente Remoto: por ahora sólo "
+                "se le pueden enviar archivos (le llegan a Descargas\\Puente Remoto). Para enviar y recibir "
+                "eligiendo las carpetas, actualizalo a la 2.8.0 o más nueva.", parent=self)
+            self._elegir_archivos()
+            return
+        if self.transferencia is not None and self.transferencia.winfo_exists():
+            self.transferencia.deiconify()
+            self.transferencia.lift()
+            self.transferencia.focus_force()
+            return
+        self.transferencia = VentanaTransferencia(self, self.sesion, self._cola.put)
+
     def _elegir_archivos(self):
         rutas = filedialog.askopenfilenames(parent=self, title="Elegí los archivos a enviar")
         if rutas:
@@ -541,12 +561,18 @@ class VentanaVisor(tk.Toplevel):
             self.sesion.enviar_archivos(rutas)
 
     def _progreso(self, nombre, enviado, total):
+        if self.transferencia is not None:
+            self.transferencia.progreso_envio(nombre, enviado, total)
+            return
         if not self.marco_progreso.winfo_ismapped():
             self.marco_progreso.pack(side="top", fill="x", before=self.lienzo)
         self.lbl_progreso.configure(text=f"Enviando {nombre}…")
         self.barra_progreso["value"] = 1000 * enviado / max(1, total)
 
     def _resultado_archivo(self, ok, mensaje):
+        if self.transferencia is not None:
+            self.transferencia.resultado_envio(ok, mensaje)
+            return
         if ok:
             self.lbl_progreso.configure(text=f"✔ Enviado: {mensaje} (en Descargas\\Puente Remoto)")
         else:
@@ -567,14 +593,24 @@ class VentanaVisor(tk.Toplevel):
             return
         self._cerrando = True
         self._soltar_teclas()
+        self._cerrar_transferencia()
         self.sesion.cerrar()
         self.app.visor_cerrado(self)
         self.destroy()
+
+    def _cerrar_transferencia(self):
+        if self.transferencia is not None:
+            try:
+                self.transferencia.cerrar()
+            except tk.TclError:
+                pass
+            self.transferencia = None
 
     def _fin(self, motivo):
         if self._cerrando:
             return
         self._cerrando = True
+        self._cerrar_transferencia()
         geometria = self.geometry()
         self.app.visor_cerrado(self)
         self.destroy()

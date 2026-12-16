@@ -66,7 +66,9 @@ TeamViewer, con seguridad de nivel empresarial:
 
   En la ventana remota: Monitor, Calidad (Automática se adapta sola a la
   conexión), Más (teclas especiales, captura de pantalla, portapapeles),
-  Enviar archivos (llegan a Descargas\Puente Remoto y se verifican),
+  Archivos (ventana como la de TightVNC: este equipo a la izquierda, el
+  remoto a la derecha; "Enviar >>" y "<< Recibir" a la carpeta que elijas;
+  todo se verifica con SHA-256 y nunca se pisa un archivo que ya existe),
   Completa (pantalla completa). Abajo se ve el candado y la huella.
 
   Historial: todas las conexiones, rechazos, contraseñas incorrectas,
@@ -166,7 +168,10 @@ ACTUALIZAR Y DESINSTALAR
     ocupado, tocá "Cerrar el programa que ocupa el puerto". Si está en verde,
     revisá el antivirus/firewall (Avast: permitir Puente Remoto / Python).
   - Si se corta la conexión, el visor reintenta solo durante ~1,5 minutos.
-  - No transmite sonido. Los archivos van del que controla al controlado.
+  - No transmite sonido.
+  - Transferir archivos necesita el permiso "Transferir archivos": con él,
+    el que controla ve las carpetas del otro equipo, le envía archivos y se
+    los trae. Por ahora se pasan archivos (no carpetas completas).
   - Firewall: reglas sólo para redes Privadas/Dominio. Si tu red figura
     como Pública, cambiala a Privada o usá el servidor intermediario.
   Puertos: 47070 TCP (red local; si está ocupado, 47071 a 47079), 7071 UDP
