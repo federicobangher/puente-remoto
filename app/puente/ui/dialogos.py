@@ -43,12 +43,13 @@ def consentimiento(app, sesion, cfg, segundos, al_responder):
     if sesion.id_visor:
         detalle += f"   (ID {sesion.id_visor})"
     detalle += f"\nDesde: {sesion.origen}"
+    detalle += "\nEl nombre y el ID los escribe el otro equipo: aceptá sólo si esperabas esta conexión."
     ttk.Label(m, text=detalle, style="Tarjeta.TLabel", justify="left").pack(anchor="w", pady=(10, 8))
     ttk.Label(m, text="Elegí qué le permitís:", style="Tenue.TLabel").pack(anchor="w")
     variables = {}
     textos = {"control": "Usar mi mouse y teclado (si no, sólo ve la pantalla)",
               "portapapeles": "Compartir el portapapeles",
-              "archivos": "Transferir archivos (ver mis carpetas, enviarme y llevarse archivos)"}
+              "archivos": "Transferir archivos (ver mis carpetas, dejarme y llevarse archivos de cualquiera)"}
     for clave, texto in textos.items():
         bloqueado = cfg.bloqueado(f"permiso_{clave}")
         v = tk.BooleanVar(value=bool(cfg[f"permiso_{clave}"]) and not bloqueado)
@@ -59,7 +60,7 @@ def consentimiento(app, sesion, cfg, segundos, al_responder):
         chk.pack(anchor="w", pady=2)
         variables[clave] = v
     ttk.Label(m, text="Aceptá sólo si conocés a esta persona. Podés cortar cuando quieras\n"
-                      "desde el cartel rojo que aparece arriba de la pantalla.",
+                      "desde el ícono de Puente Remoto junto al reloj o el cartel rojo de arriba.",
               style="Tenue.TLabel", justify="left").pack(anchor="w", pady=(10, 6))
     lbl = ttk.Label(m, text="", style="Tenue.TLabel")
     lbl.pack(anchor="w")

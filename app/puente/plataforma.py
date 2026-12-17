@@ -382,6 +382,51 @@ def excluir_de_captura(ventana) -> bool:
         return False
 
 
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x20
+WS_EX_LAYERED = 0x80000
+
+
+def atravesable(ventana, activo: bool) -> bool:
+    """Con activo=True los clics atraviesan la ventana (van a lo que hay abajo).
+    Se usa para la pastilla «Controlado por»: el que controla no la ve, así que
+    sus clics no tienen que quedar atrapados en ella."""
+    if not ES_WINDOWS:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        if activo:
+            ventana.attributes("-alpha", 0.97)       # ventana "en capas": requisito para atravesarla
+        ventana.update_idletasks()
+        hwnd = int(ventana.wm_frame(), 16)
+        estilo = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        nuevo = (estilo | WS_EX_TRANSPARENT | WS_EX_LAYERED) if activo else (estilo & ~WS_EX_TRANSPARENT)
+        if nuevo != estilo:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, nuevo)
+        return bool(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == activo
+    except Exception:
+        log.debug("atravesable falló", exc_info=True)
+        return False
+
+
+def marcar_como_de_otro_equipo(ruta: str):
+    """Marca el archivo como descargado (Zone.Identifier), igual que un navegador:
+    si es un programa, Windows avisa antes de abrirlo."""
+    if not ES_WINDOWS:
+        return
+    try:
+        with open(ruta + ":Zone.Identifier", "w", encoding="ascii", newline="") as f:
+            f.write("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=about:internet\r\n")
+    except OSError:
+        pass                    # disco que no es NTFS (por ejemplo un pendrive FAT32)
+
+
 # ------------------------------------------------------------------ administrador
 def es_administrador() -> bool:
     """¿Este proceso corre con permisos de administrador (elevado)?"""

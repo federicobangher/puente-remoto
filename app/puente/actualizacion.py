@@ -289,6 +289,13 @@ def puede_instalarse_sola(info) -> (bool, str):
     return True, ""
 
 
+def firma_comprobable(info) -> bool:
+    """¿Esta versión se puede verificar con una firma de su autor? Sólo así se instala
+    sola (sin preguntar): si alguien entrara a la cuenta de GitHub, sin la clave
+    privada de Fede no podría hacer que los equipos se instalen algo solos."""
+    return bool(info.get("url_firma")) and bool(claves_de_firma())
+
+
 def descargar_y_verificar(info, progreso=lambda hecho, total: None) -> str:
     """Descarga el .zip, comprueba SHA-256 y firma. Devuelve la ruta del .zip."""
     sha_publicado = _get(info["url_sha"], 4096).decode("ascii", "replace").split()[0].lower()

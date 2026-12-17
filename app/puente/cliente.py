@@ -13,6 +13,7 @@ from . import archivos as A
 from . import protocolo as P
 from .identidad import EquiposConocidos, huella
 from .pantalla import Decodificador
+from .plataforma import marcar_como_de_otro_equipo
 from .red import (PUERTO_DEFECTO, SinEseEquipo, buscar_equipos, conectar_directo, conectar_por_relay, es_id,
                   separar_host_puerto)
 from .registro import auditar
@@ -90,7 +91,8 @@ def abrir_conexion(destino: str, cfg, avisar=lambda texto: None):
 
 
 def conectar(destino: str, password: str, cfg, conocidos: EquiposConocidos,
-             confiar_en_cambio=lambda id_eq, nombre, vieja, nueva: False, avisar=lambda t: None):
+             confiar_en_cambio=lambda id_eq, nombre, vieja, nueva: False, avisar=lambda t: None,
+             token_reconexion: bytes = None):
     """Conecta, verifica la identidad del equipo y se autentica.
     confiar_en_cambio se llama si la huella de un equipo conocido cambió."""
     if cfg.politica.get("permitir_control_saliente") is False:
@@ -111,7 +113,7 @@ def conectar(destino: str, password: str, cfg, conocidos: EquiposConocidos,
         avisar("Verificando contraseña…")
 
     try:
-        info = P.saludo_visor(canal, cfg["nombre"], cfg["id"], id_dest, password, verificar)
+        info = P.saludo_visor(canal, cfg["nombre"], cfg["id"], id_dest, password, verificar, token_reconexion)
     except (OSError, P.ErrorProtocolo) as e:
         canal.cerrar()
         auditar("conexion_saliente", destino=destino, resultado="error", motivo=str(e)[:200])
@@ -174,11 +176,16 @@ class SesionVisor:
         self._ultimo_registro = time.monotonic()
         self.corte_de_red = False       # True si conviene reconectar
         self.version_remota = str(info.get("version", ""))
+        self.token_reconexion = info.get("token_reconexion")   # para volver a entrar si se corta
         self.al_lista = self.al_bajada = self.al_progreso_bajada = None
         self._pedido = 0
         self._bajada = None             # la bajada en curso
         self._bajada_lista = threading.Event()
         self._bajada_cancelar = False
+        # la bajada la tocan la recepción, la ventana (Cancelar) y el control de tiempo:
+        # sin este candado, cancelar justo mientras llegaba un trozo cortaba toda la sesión
+        self._lock_bajada = threading.RLock()
+        self._envio_cancelado = False
 
     def iniciar(self):
         self.activo = True
@@ -302,7 +309,23 @@ class SesionVisor:
                     self.enviar(P.T_BAJ_CANCELAR, b"{}")
                     self._cerrar_bajada(False, f"{b['nombre']}: el otro equipo dejó de responder")
 
-    def _cerrar_bajada(self, ok, mensaje, ruta=""):
+    def _cerrar_bajada(self, *a, **k):
+        with self._lock_bajada:
+            return self._cerrar_bajada_sin_lock(*a, **k)
+
+    def _bajada_inicio(self, r):
+        with self._lock_bajada:
+            return self._bajada_inicio_sin_lock(r)
+
+    def _bajada_datos(self, datos):
+        with self._lock_bajada:
+            return self._bajada_datos_sin_lock(datos)
+
+    def _bajada_fin(self, r):
+        with self._lock_bajada:
+            return self._bajada_fin_sin_lock(r)
+
+    def _cerrar_bajada_sin_lock(self, ok, mensaje, ruta=""):
         b, self._bajada = self._bajada, None
         if b and b.get("f"):
             try:
@@ -318,7 +341,7 @@ class SesionVisor:
         if b is not None and self.al_bajada:
             self.al_bajada(ok, mensaje, ruta)
 
-    def _bajada_inicio(self, r):
+    def _bajada_inicio_sin_lock(self, r):
         b = self._bajada
         if not b or r.get("pedido") != b["pedido"]:
             return
@@ -349,7 +372,7 @@ class SesionVisor:
         if self.al_progreso_bajada:
             self.al_progreso_bajada(nombre, 0, tam)
 
-    def _bajada_datos(self, datos):
+    def _bajada_datos_sin_lock(self, datos):
         b = self._bajada
         if not b or not b.get("f"):
             return
@@ -371,7 +394,7 @@ class SesionVisor:
             self.al_progreso_bajada(b["nombre"], b["rec"], b["tam"])
         b["ultimo"] = ahora
 
-    def _bajada_fin(self, r):
+    def _bajada_fin_sin_lock(self, r):
         b = self._bajada
         if not b or r.get("pedido") != b["pedido"] or not b.get("f"):
             return
@@ -392,15 +415,21 @@ class SesionVisor:
                 bytes=b["tam"], sha256=r.get("sha256"))
         if self.al_progreso_bajada:
             self.al_progreso_bajada(b["nombre"], b["tam"], b["tam"])
+        marcar_como_de_otro_equipo(b["final"])
         self._cerrar_bajada(True, os.path.basename(b["final"]), b["final"])
 
+    def cancelar_envio(self):
+        """Corta el envío en curso: el otro equipo borra lo que llegó a medias."""
+        self._envio_cancelado = True
+
     def enviar_archivos(self, rutas, carpeta_remota=""):
+        self._envio_cancelado = False
         threading.Thread(target=self._enviar_archivos, args=(list(rutas), carpeta_remota), daemon=True,
                          name="visor-archivos").start()
 
     def _enviar_archivos(self, rutas, carpeta_remota=""):
         for ruta in rutas:
-            if not self.activo:
+            if not self.activo or self._envio_cancelado:
                 return
             nombre = os.path.basename(ruta)
             try:
@@ -413,6 +442,10 @@ class SesionVisor:
                     self._encolar_masivo(P.T_ARCH_INICIO, json.dumps(inicio).encode("utf-8"))
                     enviado, ultimo_aviso = 0, 0.0
                     while self.activo and enviado < total:
+                        if self._envio_cancelado:
+                            self._encolar_masivo(P.T_ARCH_FIN, json.dumps({"sha256": "", "cancelado": True}).encode())
+                            auditar("archivo_envio_cancelado", destino=self.id_remoto or self.nombre, archivo=nombre)
+                            return
                         trozo = f.read(min(TROZO_ARCHIVO, total - enviado))
                         if not trozo:
                             break

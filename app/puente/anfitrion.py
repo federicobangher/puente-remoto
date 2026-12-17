@@ -11,7 +11,8 @@ from . import VERSION
 from . import archivos as A
 from . import protocolo as P
 from .pantalla import Adaptador, Captura, Codificador, Escalador, empaquetar_cuadro
-from .plataforma import carpeta_recibidos, crear_entrada, espacio_libre, mantener_despierto
+from .plataforma import (carpeta_recibidos, crear_entrada, espacio_libre, mantener_despierto,
+                         marcar_como_de_otro_equipo)
 from .registro import auditar
 
 log = logging.getLogger("puente.anfitrion")
@@ -56,7 +57,10 @@ class SesionAnfitrion:
         self._teclas_abajo, self._botones_abajo = set(), set()
         self._archivo = None
         self._hilo_bajada = None
-        self._bajada_cancelada = False
+        self._gen_bajada = 0            # cada pedido o cancelación invalida la bajada anterior
+        self._cupo_carpetas = threading.BoundedSemaphore(4)
+        self.token_reconexion = os.urandom(32)   # secreto para volver a entrar sin aceptar de nuevo
+        self.token_presentado = None
         self._ultima_entrada = time.monotonic()
         self.cuadros = 0
         self._terminado = False
@@ -72,6 +76,7 @@ class SesionAnfitrion:
             saludo = P.saludo_anfitrion(self.canal, self.srv.identidad, self.cfg["id"],
                                         self.cfg["nombre"], self.cfg.sal, self.srv.claves_validas())
             self.nombre_visor, self.id_visor, self.modo = saludo.nombre_visor, saludo.id_visor, saludo.modo
+            self.token_presentado = saludo.token_reconexion
             if self.srv.sesion_ocupada(self):
                 saludo.rechazar("El equipo ya tiene una sesión activa")
                 auditar("conexion_rechazada", origen=self.origen, visor=self.nombre_visor,
@@ -89,7 +94,8 @@ class SesionAnfitrion:
             self.permisos = dict(permisos)
             self.monitores = self._leer_monitores()
             saludo.aceptar({"monitores": [{"w": m["width"], "h": m["height"]} for m in self.monitores],
-                            "permisos": self.permisos, "version": VERSION})
+                            "permisos": self.permisos, "version": VERSION,
+                            "reconexion": P.b64(self.token_reconexion)})
         except P.ErrorAutenticacion:
             self.srv.fallo_password(self.origen)
             auditar("contrasena_incorrecta", origen=self.origen, visor=self.nombre_visor)
@@ -174,7 +180,7 @@ class SesionAnfitrion:
                              name="cierre").start()
         else:
             self.canal.cerrar()
-        self._bajada_cancelada = True
+        self._gen_bajada += 1
         self._cerrar_archivo(borrar=True)
         self._adaptador.cerrar()
         if era_activa:
@@ -404,14 +410,19 @@ class SesionAnfitrion:
             elif tipo == P.T_ARCH_FIN:
                 self._archivo_fin(P.cargar_json(datos))
             elif tipo in (P.T_LISTAR, P.T_MKDIR):
-                # en otro hilo: una carpeta grande o de red no frena el mouse ni el teclado
+                # en otro hilo: una carpeta grande no frena el mouse ni el teclado
                 funcion = self._fs_listar if tipo == P.T_LISTAR else self._fs_mkdir
-                threading.Thread(target=funcion, args=(P.cargar_json(datos),), daemon=True,
-                                 name="anfitrion-carpetas").start()
+                info = P.cargar_json(datos)
+                if self._cupo_carpetas.acquire(blocking=False):
+                    threading.Thread(target=self._con_cupo, args=(funcion, info), daemon=True,
+                                     name="anfitrion-carpetas").start()
+                else:
+                    self._fs_listar({"ruta": "", "pedido": info.get("pedido")},
+                                    "El equipo remoto todavía está leyendo otras carpetas; probá de nuevo")
             elif tipo == P.T_BAJAR:
                 self._fs_bajar(P.cargar_json(datos))
             elif tipo == P.T_BAJ_CANCELAR:
-                self._bajada_cancelada = True
+                self._gen_bajada += 1
             elif tipo == P.T_SALIR:
                 motivo = str(P.cargar_json(datos).get("motivo", ""))[:200]
                 self.motivo_fin = motivo or f"{self.nombre_visor} cerró la sesión"
@@ -500,6 +511,11 @@ class SesionAnfitrion:
             carpeta = carpeta_recibidos()
             elegida = str(info.get("carpeta") or "")
             if elegida:
+                prohibido = A.motivo_prohibido(elegida, escribir=True)
+                if prohibido:
+                    self._responder_archivo(False, f"{nombre}: {prohibido}")
+                    auditar("archivo_rechazado", visor=self.nombre_visor, carpeta=elegida[:300], motivo=prohibido)
+                    return
                 elegida = os.path.abspath(elegida)
                 if not os.path.isdir(elegida):
                     self._responder_archivo(False, f"{nombre}: la carpeta de destino ya no existe")
@@ -534,6 +550,10 @@ class SesionAnfitrion:
         a = self._archivo
         if not a:
             return
+        if info.get("cancelado"):
+            self._cerrar_archivo(borrar=True)
+            self._responder_archivo(False, f"{a['nombre']}: envío cancelado")
+            return
         self._cerrar_archivo(borrar=False)
         digest = a["sha"].hexdigest()
         if a["rec"] != a["tam"] or info.get("sha256") != digest:
@@ -543,6 +563,7 @@ class SesionAnfitrion:
                 pass
             self._responder_archivo(False, f"{a['nombre']}: llegó incompleto o dañado")
             return
+        marcar_como_de_otro_equipo(a["ruta"])
         auditar("archivo_recibido", visor=self.nombre_visor, archivo=a["ruta"],
                 bytes=a["tam"], sha256=digest)
         self._responder_archivo(True, os.path.basename(a["ruta"]))
@@ -559,11 +580,22 @@ class SesionAnfitrion:
             pass
         return True
 
+    def _con_cupo(self, funcion, info):
+        try:
+            funcion(info)
+        finally:
+            self._cupo_carpetas.release()
+
     def _fs_listar(self, info, error=""):
         pedido = info.get("pedido")
         if self._sin_permiso_archivos(pedido):
             return
-        r = A.listar(str(info.get("ruta") or ""))
+        ruta = str(info.get("ruta") or "")
+        prohibido = A.motivo_prohibido(ruta)
+        if prohibido:
+            r = {"ruta": "", "padre": None, "entradas": A.raices(), "error": prohibido}
+        else:
+            r = A.listar(ruta)
         r["pedido"] = pedido
         if error:
             r["error"] = error
@@ -576,7 +608,7 @@ class SesionAnfitrion:
         if self._sin_permiso_archivos(info.get("pedido")):
             return
         ruta = str(info.get("ruta") or "")
-        error = A.crear_carpeta(ruta, str(info.get("nombre") or ""))
+        error = A.motivo_prohibido(ruta, escribir=True) or A.crear_carpeta(ruta, str(info.get("nombre") or ""))
         if not error:
             auditar("carpeta_creada", visor=self.nombre_visor,
                     carpeta=os.path.join(ruta, A.nombre_seguro(str(info.get("nombre")))))
@@ -588,17 +620,25 @@ class SesionAnfitrion:
         pedido = info.get("pedido")
         if self._sin_permiso_archivos(pedido, P.T_BAJ_INICIO):
             return
-        self._bajada_cancelada = True                   # corta una bajada anterior, si había
-        if self._hilo_bajada and self._hilo_bajada.is_alive():
-            self._hilo_bajada.join(5)
-        self._bajada_cancelada = False
-        self._hilo_bajada = threading.Thread(target=self._mandar_archivo, daemon=True, name="anfitrion-bajada",
-                                             args=(str(info.get("ruta") or ""), pedido))
+        self._gen_bajada += 1                           # corta una bajada anterior, si había
+        gen, anterior = self._gen_bajada, self._hilo_bajada
+
+        def correr():
+            if anterior is not None and anterior.is_alive():
+                anterior.join(5)                        # (en este hilo: la recepción no se frena)
+            if gen == self._gen_bajada:
+                self._mandar_archivo(str(info.get("ruta") or ""), pedido, gen)
+        self._hilo_bajada = threading.Thread(target=correr, daemon=True, name="anfitrion-bajada")
         self._hilo_bajada.start()
 
-    def _mandar_archivo(self, ruta, pedido):
+    def _mandar_archivo(self, ruta, pedido, gen=None):
         nombre = os.path.basename(ruta) or "archivo"
+        gen = self._gen_bajada if gen is None else gen
         try:
+            prohibido = A.motivo_prohibido(ruta)
+            if prohibido:
+                auditar("archivo_rechazado", visor=self.nombre_visor, archivo=ruta[:300], motivo=prohibido)
+                raise OSError(prohibido)
             ruta = os.path.abspath(ruta)
             if not os.path.isfile(ruta):
                 raise OSError(f"{nombre} no existe o es una carpeta")
@@ -608,7 +648,7 @@ class SesionAnfitrion:
                 self.canal.enviar_json(P.T_BAJ_INICIO, {"pedido": pedido, "nombre": nombre, "tam": tam})
                 enviado = 0
                 while enviado < tam:
-                    if self._bajada_cancelada or not self.activo:
+                    if gen != self._gen_bajada or not self.activo:
                         return
                     trozo = f.read(min(TROZO_BAJADA, tam - enviado))
                     if not trozo:

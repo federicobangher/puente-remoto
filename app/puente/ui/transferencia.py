@@ -277,6 +277,7 @@ class VentanaTransferencia(tk.Toplevel):
                                 "Las carpetas completas no se envían: abrila y elegí los archivos.", parent=self)
             return
         self._subidas_pendientes += len(archivos)
+        self.btn_cancelar.state(["!disabled"])
         self._estado(f"Enviando {len(archivos)} archivo(s) a {self.remoto.ruta}…")
         self.sesion.enviar_archivos(archivos, self.remoto.ruta)
 
@@ -301,6 +302,10 @@ class VentanaTransferencia(tk.Toplevel):
         if self._recibiendo:
             self.sesion.cancelar_bajada()
             self._recibiendo = False
+        if self._subidas_pendientes:
+            self.sesion.cancelar_envio()
+            self._subidas_pendientes = 0
+            self._estado("Envío cancelado: el otro equipo borra lo que llegó a medias")
         self.btn_cancelar.state(["disabled"])
         self.barra["value"] = 0
 
@@ -311,8 +316,11 @@ class VentanaTransferencia(tk.Toplevel):
     def resultado_envio(self, ok, mensaje):
         self._subidas_pendientes = max(0, self._subidas_pendientes - 1)
         self._estado(f"✔ Enviado: {mensaje}" if ok else f"✖ {mensaje}")
-        if self._subidas_pendientes == 0 and self.remoto.ruta:
-            self.abrir_remoto(self.remoto.ruta)
+        if self._subidas_pendientes == 0:
+            if not self._recibiendo:
+                self.btn_cancelar.state(["disabled"])
+            if self.remoto.ruta:
+                self.abrir_remoto(self.remoto.ruta)
 
     def _resultado_bajada(self, ok, mensaje, ruta):
         self._por_recibir = max(0, getattr(self, "_por_recibir", 1) - 1)

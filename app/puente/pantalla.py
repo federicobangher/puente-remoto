@@ -242,9 +242,12 @@ class Decodificador:
             self.sucio = (min(a[0], x), min(a[1], y), max(a[2], x + w), max(a[3], y + h))
 
     @staticmethod
-    def _abrir(trozo_datos):
+    def _abrir(pieza):
+        x, y, w, h, trozo_datos = pieza
         trozo = Image.open(io.BytesIO(trozo_datos))
-        if trozo.format != "JPEG":
+        # el tamaño se controla ANTES de descomprimir: un equipo malicioso no puede
+        # hacer reservar gigas de memoria con una cabecera falsa
+        if trozo.format != "JPEG" or trozo.size != (w, h):
             raise ValueError("Imagen inválida")
         trozo.load()
         return trozo
@@ -270,9 +273,9 @@ class Decodificador:
             piezas.append((x, y, w, h, datos[pos:pos + largo]))
             pos += largo
         if len(piezas) > 1:
-            imagenes = list(_HILOS.map(lambda p: self._abrir(p[4]), piezas))
+            imagenes = list(_HILOS.map(self._abrir, piezas))
         else:
-            imagenes = [self._abrir(p[4]) for p in piezas]
+            imagenes = [self._abrir(p) for p in piezas]
         for (x, y, w, h, _), trozo in zip(piezas, imagenes):
             if trozo.size != (w, h):
                 raise ValueError("Imagen inválida")

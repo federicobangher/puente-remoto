@@ -199,6 +199,31 @@ jobs:
               print('OK: el cartel no sale en la imagen')
           else:
               print('Este Windows de GitHub no captura ventanas: no se pudo comprobar')
+          # la pastilla deja pasar los clics (el que controla no la ve)
+          import ctypes
+          from ctypes import wintypes
+          u = ctypes.windll.user32
+          u.WindowFromPoint.argtypes = [wintypes.POINT]; u.WindowFromPoint.restype = wintypes.HWND
+          u.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]; u.GetAncestor.restype = wintypes.HWND
+          hwnd = int(b.wm_frame(), 16)
+          def debajo():
+              h = u.WindowFromPoint(wintypes.POINT(500, 150))
+              return (u.GetAncestor(h, 2) or h) if h else 0
+          antes = debajo()
+          assert plataforma.atravesable(b, True), 'no se pudo hacer atravesable'
+          for _ in range(10): r.update(); time.sleep(0.05)
+          despues = debajo()
+          print('ventana bajo el mouse antes:', antes == hwnd, '| después:', despues == hwnd)
+          assert antes == hwnd and despues != hwnd, 'los clics no atraviesan la pastilla'
+          assert plataforma.atravesable(b, False), 'no se pudo volver a hacer clickeable'
+          print('OK: los clics atraviesan la pastilla y se puede volver atrás')
+          # archivos recibidos: marcados como descargados (Windows avisa antes de abrir un programa)
+          import os, tempfile
+          f = os.path.join(tempfile.mkdtemp(), 'recibido.exe'); open(f, 'wb').write(b'MZ')
+          plataforma.marcar_como_de_otro_equipo(f)
+          marca = open(f + ':Zone.Identifier', encoding='ascii', newline='').read()
+          assert 'ZoneId=3\r\n' in marca, marca
+          print('OK: marca de archivo descargado')
           "@
 
       # Instalación completa de verdad, como en cada PC (Windows PowerShell 5.1, como administrador)

@@ -1,6 +1,23 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.9.1  (diciembre 2026) - Auditoría completa de seguridad (ver INFORME_AUDITORIA.txt)
+  - Una versión nueva SIN firma ya no se instala sola: avisa y se instala
+    a mano. (Para que vuelvan a instalarse solas: ejecutar Firmar.cmd.)
+  - "Transferir archivos" nunca permite carpetas de red, ni la carpeta de
+    datos de Puente Remoto, ni dejar archivos en Windows, en las carpetas
+    de Inicio o en las del programa.
+  - Volver a entrar sin aceptar (después de un corte) ahora necesita un
+    secreto de un solo uso de la sesión cortada, no sólo el nombre y el ID.
+  - La pastilla "Controlado por" deja pasar los clics del que controla
+    (no la ve); cortar y quitar el control, desde el ícono junto al reloj.
+  - Cancelar una recepción ya no puede cortar la sesión, y ahora también
+    se pueden cancelar los envíos.
+  - Archivos recibidos marcados como descargados (Windows avisa antes de
+    abrir un programa).
+  - Límites nuevos: mensajes chicos antes de la contraseña, imágenes con
+    tamaño falso, conexiones por el servidor y pedidos de carpetas.
+
 2.9.0  (diciembre 2026) - Cartel más discreto y botón del menú Inicio
   - El cartel rojo "Controlado por ..." ya no aparece en la imagen que ve
     el que controla (Windows 10 versión 2004 o más nueva): no tapa nada y

@@ -1,4 +1,191 @@
 ﻿==============================================================
+  INFORME DE AUDITORÍA 2 - PUENTE REMOTO 2.9.0 -> 2.9.1
+  Herramienta creada por Federico Bangher
+  Fecha: 17/12/2026
+==============================================================
+
+1. ALCANCE
+----------
+Relevamiento y revisión completa del código de la versión 2.9.0
+(unas 10.000 líneas): protocolo y cifrado, equipo controlado,
+visor, transferencia de archivos (nueva en 2.8.0), servidor
+intermediario y entrada por Cloudflare (2.7.x), lista de servidores,
+actualización automática, instalador, desinstalador, interfaz y
+cartel de sesión (2.9.0). Cuatro ejes: seguridad, errores,
+rendimiento y usabilidad. La auditoría anterior (11/12/2026, abajo)
+cubría hasta la 2.0.
+
+Resultado: 17 hallazgos.
+  2 altos (1 corregido; 1 de diseño, pendiente con plan),
+  4 medios (todos corregidos),
+  9 bajos (7 corregidos, 1 mitigado, 1 aceptado),
+  2 informativos (aceptados).
+
+
+2. SUPERFICIE RELEVADA
+----------------------
+  Entrada por red local .... TCP 47070 (cifrado + SPAKE2), UDP 7071
+                             (búsqueda; sólo responde ID y nombre).
+  Entrada por internet ..... servidor intermediario (wss:// por
+                             Cloudflare, entrada pública). El servidor
+                             no ve contenido: todo va cifrado de punta
+                             a punta y el equipo controlado firma su
+                             identidad (Ed25519).
+  Permisos por sesión ...... control, portapapeles, archivos.
+  Salidas a internet ....... GitHub (versiones y lista de servidores),
+                             python.org (instalador).
+  Privilegios .............. el programa abre como administrador por
+                             tareas programadas (para poder controlar
+                             ventanas de administrador).
+
+
+3. HALLAZGOS Y CORRECCIONES
+---------------------------
+SEGURIDAD
+A1  ALTA   Actualización automática sin firma. El programa todavía no
+           trae claves de firma (falta ejecutar Firmar.cmd), y en ese
+           caso instalaba SOLO cualquier versión publicada en GitHub,
+           como administrador, en todas las PCs. Si alguien entrara a la
+           cuenta de GitHub, podría instalar lo que quisiera en todos
+           los equipos. La opción decía "firmadas" y no era así.
+           -> CORREGIDO: una versión sólo se instala sola si su firma se
+              puede comprobar con una clave del programa. Si no, avisa y
+              se instala a mano (con un clic).
+              PENDIENTE DE FEDE: ejecutar Firmar.cmd una vez (crea la
+              clave en su PC); desde ahí vuelve la actualización sola y
+              la lista de servidores también queda firmada.
+
+A2  ALTA   (diseño) El programa corre como administrador sin preguntar
+           (tareas programadas), pero sus archivos, su entorno de Python,
+           el Python base y la carpeta temporal de las actualizaciones
+           están en carpetas que el usuario común puede modificar. Un
+           programa malicioso que ya corriera en esa cuenta podría
+           modificarlos y conseguir permisos de administrador sin que
+           Windows pregunte (salteo de UAC). No sirve para entrar desde
+           afuera: hace falta que ya haya algo malicioso en la PC.
+           -> PENDIENTE (cambio grande): instalar en "Archivos de
+              programa" con un Python propio dentro de esa carpeta (sólo
+              administradores pueden modificarla), y que las
+              actualizaciones se descompriman ahí. Se hace aparte porque
+              cambia dónde se instala todo y hay que probarlo en las PCs.
+
+M1  MEDIA  El permiso "Transferir archivos" daba más de lo que parecía:
+           como el programa corre como administrador, permitía dejar
+           archivos en la carpeta de Windows o en las de Inicio
+           (programas que arrancan solos), leer la identidad y la
+           configuración de Puente Remoto, y abrir carpetas de red
+           (\\servidor\...), lo que hace que Windows mande la identidad
+           del usuario a ese servidor.
+           -> CORREGIDO: nunca se permiten carpetas de red, ni ver o
+              llevarse la carpeta de datos de Puente Remoto, ni dejar
+              archivos en Windows, en las carpetas de Inicio o en las del
+              programa (aunque la ruta venga disfrazada con ".."). Queda
+              en la auditoría. El cartel de aceptación ahora lo explica.
+
+M2  MEDIA  Reconexión sin volver a aceptar: el equipo controlado
+           reconocía al visor sólo por su nombre e ID, que los escribe el
+           propio visor. Alguien con la contraseña, en los 2 minutos
+           después de un corte, podía hacerse pasar por él y entrar sin
+           que lo acepten.
+           -> CORREGIDO: en cada sesión el equipo controlado le da al
+              visor un secreto de un solo uso (viaja cifrado); sin ese
+              secreto, hay que aceptar de nuevo.
+
+M3  MEDIA  (agregado en 2.9.0) El cartel "Controlado por" ya no sale en
+           la imagen del que controla, pero seguía en la pantalla: un
+           clic del que controla justo en ese lugar caía en el cartel (y
+           podía tocar "Desconectar" o quitar el control sin verlo).
+           -> CORREGIDO: cuando el cartel no sale en la imagen, es una
+              pastilla que sólo indica, y los clics la atraviesan. Cortar
+              y quitar el control se hace desde el ícono junto al reloj
+              (o el cartel completo, cuando Windows lo necesita para el
+              aviso de ventana de administrador).
+
+S1  BAJA   Antes de probar la contraseña, el equipo controlado aceptaba
+           mensajes de hasta 16 MB (sólo el primero estaba limitado).
+           -> 64 KB hasta terminar la autenticación.
+S2  BAJA   El visor descomprimía cada imagen antes de controlar su
+           tamaño: un equipo malicioso podía hacerle reservar mucha
+           memoria. -> El tamaño se controla antes de descomprimir.
+S3  BAJA   Conexiones entrantes por el servidor sin tope en el equipo
+           (el servidor sí limita). -> Tope de 8, como en la red local.
+S4  BAJA   Pedidos de carpetas sin tope (un hilo por pedido).
+           -> Como máximo 4 a la vez.
+S5  BAJA   Archivos recibidos sin "marca de descargado": Windows no
+           avisaba al abrir un programa recibido. -> Se marcan como
+           los navegadores (Zone.Identifier), en los dos sentidos.
+S6  BAJA   El nombre del equipo que pide conectarse lo elige él (podría
+           llamarse "Soporte Microsoft"). -> MITIGADO: el cartel de
+           aceptación lo aclara y muestra desde qué IP viene.
+S7  BAJA   ACEPTADO: con 30 contraseñas incorrectas en 5 minutos el
+           equipo deja de aceptar conexiones 5 minutos. Alguien que sepa
+           el ID podría usarlo para molestar, pero es lo que impide
+           adivinar la contraseña (y el acceso desatendido sigue igual
+           de protegido).
+I1  INFO   ACEPTADO: en el servidor, el primer equipo que usa un ID se
+           queda con él (nadie puede robarlo). Con IDs al azar de 9
+           cifras y los límites por IP, ocupar IDs ajenos no es práctico.
+I2  INFO   ACEPTADO: el servidor ve metadatos (qué ID se conecta con
+           cuál, cuándo y cuánto tráfico), nunca el contenido.
+
+ERRORES
+E1  MEDIA  Cancelar una recepción justo mientras llegaba un trozo podía
+           cortar TODA la sesión ("Se perdió la conexión").
+           -> Candado en la recepción; probado cancelando 5 veces seguidas
+              en plena transferencia.
+E2  BAJA   Pedir un archivo mientras se mandaba otro frenaba el mouse y
+           el teclado hasta 5 segundos. -> Se espera en otro hilo.
+E3  BAJA   Un envío de archivos no se podía cancelar. -> "Cancelar" corta
+           el envío y el otro equipo borra lo que llegó a medias.
+
+Además, en esta misma semana (2.8.1 a 2.9.0) se corrigieron: el
+instalador que mostraba 2.6.1, el Python "sin GIL", numpy que no carga
+en algunas PCs (método alternativo), las pausas de la consola, la
+instalación más rápida y el cartel que tapaba la imagen.
+
+RENDIMIENTO
+  Sin problemas nuevos. Detección de cambios: 5 ms por imagen Full HD
+  (6 ms sin numpy). Reinstalación: 4 s. Instalación nueva: unos 21 s.
+
+USABILIDAD
+  Botón del menú Inicio remoto, cartel discreto, Cancelar también para
+  los envíos, mensajes claros cuando una carpeta no se permite.
+
+
+4. VERIFICACIÓN
+---------------
+  - 176 pruebas automáticas (Linux, Python 3.12, 3.14 y 3.15), también
+    todas sin numpy.
+  - Las mismas en Windows real (GitHub), más: instalación,
+    reinstalación, entorno roto, numpy roto, servidor intermediario,
+    cartel fuera de la captura, clics que atraviesan la pastilla y
+    marca de archivo descargado.
+  - Prueba de la interfaz completa.
+  Pruebas nuevas de esta auditoría: lugares prohibidos (carpeta de
+  datos, carpetas de red, rutas con ".."), secreto de reconexión (con
+  y sin él), cancelar recepciones y envíos, mensajes gigantes antes de
+  la contraseña, imagen con tamaño falso y que nada sin firma se
+  instale solo.
+
+
+5. PENDIENTES (por orden de importancia)
+----------------------------------------
+  1. Fede: ejecutar Firmar.cmd una vez y guardar la copia de la clave
+     (en el pendrive, no en la nube). Con eso las versiones y la lista
+     de servidores quedan firmadas y se vuelven a actualizar solas.
+  2. Fede: activar la verificación en dos pasos en GitHub y Cloudflare.
+  3. A2: instalar en "Archivos de programa" con Python propio (cuando
+     Fede lo decida; se prueba primero en una PC).
+  4. Fede: reinstalar el servidor de la PcInternet con el último
+     paquete (cuenta limitada, firewall, clave nueva).
+  5. Opcional: DNSSEC del dominio (cargar el DS en NIC Argentina).
+
+
+==============================================================
+  AUDITORÍA ANTERIOR
+==============================================================
+
+==============================================================
   INFORME DE AUDITORÍA - PUENTE REMOTO 1.0 -> 2.0
   Herramienta creada por Federico Bangher
   Fecha: 11/12/2026

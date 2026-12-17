@@ -140,7 +140,8 @@ class App:
                 self.servicio.fijar_password(datos["pw"])
                 r = datos.get("reconexion")
                 if r:
-                    self.servicio.preparar_reconexion(r["id"], r["nombre"], r["permisos"])
+                    self.servicio.preparar_reconexion(r["id"], r["nombre"], r["permisos"],
+                                                      token=P.de_b64(r.get("token", "")))
                 log.info("Reiniciado como administrador: se conserva la contraseña")
         except Exception:
             log.warning("No se pudo leer el traspaso", exc_info=True)
@@ -156,7 +157,8 @@ class App:
         s = self.servicio.sesion
         datos = {"pw": self.servicio.password, "t": time.time()}
         if s and s.activo:
-            datos["reconexion"] = {"id": s.id_visor, "nombre": s.nombre_visor, "permisos": s.permisos}
+            datos["reconexion"] = {"id": s.id_visor, "nombre": s.nombre_visor, "permisos": s.permisos,
+                                   "token": P.b64(s.token_reconexion)}
         try:
             secretos.escribir_privado(self._ruta_traspaso(),
                                       secretos.proteger(json.dumps(datos).encode("utf-8")).encode("ascii"))
@@ -242,14 +244,17 @@ class App:
         if manual:
             self.mostrar()
             self._abrir_ventana_actualizacion()
-        elif not motivo and self.cfg["actualizacion_automatica"]:
+        elif not motivo and self.cfg["actualizacion_automatica"] and actualizacion.firma_comprobable(info):
             if self._libre():
                 self.actualizar(info, auto=True)
             else:
                 self.root.after(REINTENTO_OCUPADO_MS, lambda: self.buscar_actualizacion(False))
         elif self._version_avisada != info["version"]:
             self._version_avisada = info["version"]
-            self.bandeja.avisar(f"Hay una versión nueva de {NOMBRE}: {info['version']}.")
+            sin_firma = not motivo and self.cfg["actualizacion_automatica"]
+            self.bandeja.avisar(f"Hay una versión nueva de {NOMBRE}: {info['version']}."
+                                + (" Abrí el programa para instalarla (no se instala sola porque no "
+                                   "está firmada)." if sin_firma else ""))
 
     def _abrir_ventana_actualizacion(self):
         info = getattr(self, "_info_nueva", None)
@@ -768,6 +773,7 @@ class App:
         b.configure(bg=T.ROJO)
         b._movido = False
         b._plegar = None
+        b._excluida = False             # True: no sale en la imagen del otro y los clics la atraviesan
         self._banner_chico = tk.Label(b, text="", bg=T.ROJO, fg="#ffffff", font=(T.FUENTE, 9, "bold"),
                                       cursor="hand2", padx=10, pady=1)
         self._banner_chico.bind("<Button-1>", lambda e: self._desplegar_banner(True))
@@ -807,7 +813,7 @@ class App:
         b.bind("<Enter>", lambda e: self._programar_achicar(None))
         b.bind("<Leave>", lambda e: self._programar_achicar(self.ESPERA_ACHICAR_MS))
         self._programar_achicar(self.ESPERA_ACHICAR_MS)
-        b.after(60, lambda: b.winfo_exists() and plataforma.excluir_de_captura(b))
+        b.after(60, lambda: self._excluir_banner(b))
 
         def inicio(e):
             b._arr = (e.x_root - b.winfo_x(), e.y_root - b.winfo_y())
@@ -819,6 +825,17 @@ class App:
         for w in (grande, fila, self._lbl_banner):
             w.bind("<ButtonPress-1>", inicio)
             w.bind("<B1-Motion>", mover)
+
+    def _excluir_banner(self, b):
+        """Si Windows lo permite, el cartel no sale en la imagen del que controla. Como
+        él no lo ve, la pastilla deja pasar los clics (si no, un clic suyo justo ahí
+        caería en el cartel sin que sepa por qué). Acá se corta o se quita el
+        control desde el ícono junto al reloj."""
+        if self.banner is not b or not b.winfo_exists() or not plataforma.excluir_de_captura(b):
+            return
+        b._excluida = True
+        self._actualizar_banner(b._sesion)
+        self._desplegar_banner(False)
 
     def _desplegar_banner(self, desplegar):
         b = self.banner
@@ -837,6 +854,8 @@ class App:
             b.update_idletasks()
             if not b._movido:
                 b.geometry(f"+{(b.winfo_screenwidth() - b.winfo_reqwidth()) // 2}+0")
+            if b._excluida:
+                plataforma.atravesable(b, not desplegar)
         if desplegar:
             self._programar_achicar(self.ESPERA_ACHICAR_MS)
 
@@ -870,7 +889,10 @@ class App:
         seg = int(time.time() - (sesion.inicio or time.time()))
         reloj = f"{seg // 3600:02d}:{seg % 3600 // 60:02d}:{seg % 60:02d}"
         self._lbl_banner.configure(text=f"●  Controlado por {sesion.nombre_visor}  ·  {reloj}")
-        self._banner_chico.configure(text=f"●  {sesion.nombre_visor}  ·  {reloj}  ▾")
+        if self.banner._excluida:      # sólo indica: se maneja desde el ícono junto al reloj
+            self._banner_chico.configure(text=f"●  Controlado por {sesion.nombre_visor}  ·  {reloj}", cursor="")
+        else:
+            self._banner_chico.configure(text=f"●  {sesion.nombre_visor}  ·  {reloj}  ▾")
 
     def _aviso_banner(self, texto, carpeta):
         if self.banner is not None and self.banner.winfo_exists():
@@ -947,7 +969,8 @@ class App:
     # ================================================================ reconexión
     def fin_de_visor(self, visor, motivo, geometria):
         if visor.sesion.corte_de_red and visor.reconexion and visor.reconexion[1]:
-            Reconector(self, visor.reconexion, visor.sesion.nombre, motivo, geometria)
+            Reconector(self, (visor.reconexion[0], visor.reconexion[1], visor.sesion.token_reconexion),
+                       visor.sesion.nombre, motivo, geometria)
         else:
             self.aviso(f"Sesión terminada.\n{motivo}")
 
@@ -1068,7 +1091,7 @@ class Reconector:
 
     def __init__(self, app, reconexion, nombre, motivo, geometria):
         self.app = app
-        self.destino, self.password = reconexion
+        self.destino, self.password, self.token = reconexion
         self.geometria = geometria
         self.cancelado = False
         self.ahora = threading.Event()
@@ -1113,7 +1136,7 @@ class Reconector:
                 self._estado(f"Reconectando (intento {n} de {total})…")
                 try:
                     sesion = conectar(self.destino, self.password, self.app.cfg, self.app.conocidos,
-                                      lambda *a: False, lambda t: None)
+                                      lambda *a: False, lambda t: None, token_reconexion=self.token)
                 except P.ErrorProtocolo as e:
                     texto = str(e)
                     log.info("Reconexión %s fallida: %s", n, texto)

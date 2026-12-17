@@ -1,5 +1,6 @@
 """Servicio del equipo controlado: escucha, servidor intermediario,
 contraseñas, bloqueo por intentos fallidos y coordinación de sesiones."""
+import hmac
 import logging
 import os
 import threading
@@ -282,12 +283,14 @@ class Servicio:
 
     VENTANA_RECONEXION = 120
 
-    def preparar_reconexion(self, id_visor, nombre, permisos, segundos=None):
+    def preparar_reconexion(self, id_visor, nombre, permisos, segundos=None, token=None):
         """Durante unos minutos, el mismo visor puede volver a entrar sin que
-        haya que aceptar de nuevo (igual necesita la contraseña)."""
-        if not id_visor:
+        haya que aceptar de nuevo. Necesita la contraseña Y el secreto de un solo
+        uso que recibió en la sesión cortada (el nombre y el ID los elige el otro
+        equipo, así que solos no prueban nada)."""
+        if not id_visor or not token:
             return
-        self.reconexion = {"id": id_visor, "nombre": nombre, "permisos": dict(permisos),
+        self.reconexion = {"id": id_visor, "nombre": nombre, "permisos": dict(permisos), "token": bytes(token),
                            "vence": time.monotonic() + (segundos or self.VENTANA_RECONEXION)}
 
     def _es_reconexion(self, sesion):
@@ -295,7 +298,9 @@ class Servicio:
         if not r or time.monotonic() > r["vence"]:
             self.reconexion = None
             return None
-        if sesion.id_visor and sesion.id_visor == r["id"] and sesion.nombre_visor == r["nombre"]:
+        token = getattr(sesion, "token_presentado", None)
+        if (sesion.id_visor and sesion.id_visor == r["id"] and sesion.nombre_visor == r["nombre"]
+                and token and hmac.compare_digest(token, r["token"])):
             self.reconexion = None
             return r
         return None
@@ -334,7 +339,8 @@ class Servicio:
                 self.sesion = None
         # si se cortó la red, se conserva la contraseña para poder reconectar
         if sesion.corte_de_red:
-            self.preparar_reconexion(sesion.id_visor, sesion.nombre_visor, sesion.permisos)
+            self.preparar_reconexion(sesion.id_visor, sesion.nombre_visor, sesion.permisos,
+                                     token=getattr(sesion, "token_reconexion", None))
         if self.cfg["renovar_tras_sesion"] and sesion.modo == "temporal" and not sesion.corte_de_red:
             self.renovar_password()
             self.ui.password_cambiada()

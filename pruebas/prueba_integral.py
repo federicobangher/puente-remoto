@@ -408,7 +408,51 @@ def _prueba_transferencia(s, srv):
     time.sleep(0.5)
     ok(not [n for n in os.listdir(local) if n.endswith(".parte") or n.startswith("enorme")],
        "al cancelar no queda ningún archivo a medias")
+    # cancelar muchas veces justo mientras llegan los trozos: nunca corta la sesión
+    for _ in range(5):
+        bajadas.clear()
+        with open(enorme, "wb") as f:
+            f.truncate(200 * 1024 * 1024)
+        s.bajar_archivos([enorme], local)
+        esperar(lambda: progreso and progreso[-1][0] == "enorme.bin" and progreso[-1][1] > 0, 10)
+        s.cancelar_bajada()
+        esperar(lambda: bajadas, 5)
+    time.sleep(0.5)
+    ok(s.activo, "cancelar mientras llegan datos no corta la sesión")
     os.remove(enorme)
+    # cancelar un ENVÍO a mitad de camino: el otro equipo borra lo que llegó
+    res.clear()
+    grande_envio = os.path.join(local, "pesado.bin")
+    with open(grande_envio, "wb") as f:
+        f.truncate(300 * 1024 * 1024)
+    prog_envio = []
+    s.al_progreso = lambda n, e, t: prog_envio.append(e)
+    s.enviar_archivos([grande_envio], remoto)
+    esperar(lambda: prog_envio and prog_envio[-1] > 5 * 1024 * 1024, 15)
+    s.cancelar_envio()
+    ok(esperar(lambda: res, 15) and not res[0][0] and "cancelado" in res[0][1], f"se puede cancelar el envío: {res}")
+    time.sleep(0.5)
+    ok(not [n for n in os.listdir(remoto) if n.startswith("pesado")], "el envío cancelado no deja nada a medias")
+    s.al_progreso = None
+    os.remove(grande_envio)
+    # lugares prohibidos aunque se tenga el permiso de archivos
+    from puente.config import carpeta_datos
+    r = pedir(s.listar_remoto, carpeta_datos())
+    ok("seguridad" in r.get("error", "") and not any(e["n"] == "config.json" for e in r.get("entradas", [])),
+       f"no deja ver la carpeta de datos de Puente Remoto: {r.get('error')}")
+    r = pedir(s.listar_remoto, "\\\\servidor-falso\\compartida")
+    ok("red" in r.get("error", ""), f"no deja abrir carpetas de red (\\\\servidor): {r.get('error')}")
+    res.clear()
+    s.enviar_archivos([origen], carpeta_datos())
+    ok(esperar(lambda: res, 10) and not res[0][0] and "seguridad" in res[0][1]
+       and not os.path.exists(os.path.join(carpeta_datos(), "informe.pdf")),
+       f"no deja dejar archivos en la carpeta de datos: {res}")
+    bajadas.clear()
+    s.bajar_archivos([os.path.join(carpeta_datos(), "config.json")], local)
+    ok(esperar(lambda: bajadas, 10) and not bajadas[0][0] and "seguridad" in bajadas[0][1],
+       f"no deja llevarse la configuración ni la identidad: {bajadas[:1]}")
+    ok(AR.motivo_prohibido(os.path.join(carpeta_datos(), "..", os.path.basename(carpeta_datos()), "x"))
+       and not AR.motivo_prohibido(remoto), "tampoco con rutas disfrazadas (..)")
     # la sesión sigue andando después de todo eso
     antes = s.cuadros
     ok(esperar(lambda: s.cuadros > antes, 8), "la imagen sigue llegando durante y después de las transferencias")
@@ -1082,7 +1126,7 @@ def prueba_renovacion():
     ok(not srv.revisar_renovacion(srv.proxima_renovacion() + 1) and srv.password == pw and srv.renovacion_pendiente,
        "con una sesión en curso, espera a que termine")
     srv.sesion = None
-    srv.preparar_reconexion("123456789", "visor", {"control": True})
+    srv.preparar_reconexion("123456789", "visor", {"control": True}, token=os.urandom(32))
     ok(not srv.revisar_renovacion(srv.proxima_renovacion() + 1), "si la sesión se cortó y puede volver, también espera")
     srv.reconexion = None
     ok(srv.revisar_renovacion(srv.proxima_renovacion() + 1) and srv.password != pw and not srv.renovacion_pendiente,
@@ -1135,10 +1179,48 @@ def prueba_pantalla_sin_numpy():
         PA.np = real
 
 
+def prueba_endurecimiento():
+    """Arreglos de la auditoría de la 2.9.0."""
+    import io
+    import struct as st
+    from puente import actualizacion as ACT
+    from puente import pantalla as PA
+    # 1) antes de probar la contraseña sólo se aceptan mensajes chicos
+    a, b = socket.socketpair()
+    ca, cb = P.Canal(a), P.Canal(b)
+    k1, k2 = os.urandom(32), os.urandom(32)
+    ca.activar_cifrado(k1, k2)
+    cb.activar_cifrado(k2, k1)
+    threading.Thread(target=lambda: ca.enviar(P.T_AUTH, b"x" * 200_000), daemon=True).start()
+    try:
+        cb.recibir_json(P.T_AUTH, P.MAX_SALUDO)
+        ok(False, "un mensaje gigante antes de la contraseña debería rechazarse")
+    except P.ErrorProtocolo:
+        ok(True, "antes de probar la contraseña no se aceptan mensajes gigantes (64 KB como máximo)")
+    a.close()
+    b.close()
+    # 2) una imagen con cabecera falsa se rechaza antes de descomprimirla
+    buf = io.BytesIO()
+    Image.new("RGB", (4000, 4000)).save(buf, "JPEG", quality=10)
+    jpg = buf.getvalue()
+    cuadro = st.pack("!HHHHBH", 64, 64, 0xFFFF, 0xFFFF, 1, 1) + st.pack("!HHHHI", 0, 0, 16, 16, len(jpg)) + jpg
+    t0 = time.monotonic()
+    try:
+        PA.Decodificador().preparar(cuadro)
+        ok(False, "una imagen con tamaño falso debería rechazarse")
+    except ValueError:
+        ok(time.monotonic() - t0 < 0.5, "una imagen con tamaño falso se rechaza sin descomprimirla")
+    # 3) sin firma comprobable, una versión nueva NO se instala sola
+    ok(not ACT.firma_comprobable({"url_firma": "https://x/y.firma"}) if not ACT.claves_de_firma() else True,
+       "sin claves de firma en el programa, ninguna versión se instala sola")
+    ok(not ACT.firma_comprobable({"url_firma": None}), "una versión sin firma nunca se instala sola")
+
+
 def main():
     registro.configurar(TMP, "prueba")
     print("A) Unidades")
     prueba_pantalla_sin_numpy()
+    prueba_endurecimiento()
     ok(P.es_password_temporal("abcd-ef23") and P.es_password_temporal("ABCD EF23"), "formato temporal")
     ok(not P.es_password_temporal("MiClave2026!"), "clave fija no es temporal")
     ok(P.problemas_clave_fija("corta1") and not P.problemas_clave_fija("ClaveSegura2026"), "reglas de clave fija")
@@ -1342,8 +1424,10 @@ def main():
     ok(esperar(lambda: srv.sesion is None, 40), "el anfitrión detecta el corte")
     ok(srv.password == pw, "tras un corte de red la contraseña NO cambia (para poder reconectar)")
     preguntas = ui.preguntas
-    s6 = con(pw)
-    ok(ui.preguntas == preguntas, "la reconexión del mismo visor no vuelve a pedir aceptar")
+    ok(isinstance(s5.token_reconexion, bytes) and len(s5.token_reconexion) == 32,
+       "el visor recibe un secreto de un solo uso para reconectar")
+    s6 = con(pw, token_reconexion=s5.token_reconexion)
+    ok(ui.preguntas == preguntas, "la reconexión del mismo visor (con su secreto) no vuelve a pedir aceptar")
     s6.iniciar()
     ok(esperar(lambda: s6.cuadros > 0), "la sesión reconectada funciona")
     # reinicio como administrador: el visor debe saber que tiene que reconectar
@@ -1356,6 +1440,12 @@ def main():
     ok(ui.preguntas == preguntas + 1, "otro visor distinto SÍ tiene que ser aceptado")
     s7.cerrar()                                   # cerrar sin haber arrancado
     ok(esperar(lambda: srv.sesion is None), "cerrar una sesión que no arrancó libera al otro equipo")
+    # alguien que copia el nombre y el ID del visor, pero no tiene el secreto, tiene que ser aceptado
+    preguntas = ui.preguntas
+    s8 = con(srv.password, token_reconexion=os.urandom(32))
+    ok(ui.preguntas == preguntas + 1, "con el mismo nombre e ID pero sin el secreto, hay que aceptarlo")
+    s8.cerrar()
+    esperar(lambda: srv.sesion is None)
     cfg_a["desatendido_activo"] = True
 
     print("C3) Puerto ocupado: puerto alternativo y recuperación sola")

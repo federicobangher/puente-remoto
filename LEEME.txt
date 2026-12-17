@@ -16,7 +16,8 @@ TeamViewer, con seguridad de nivel empresarial:
     Si un equipo conocido cambia de identidad, el programa avisa.
   - El que es controlado decide qué se permite (mouse y teclado,
     portapapeles, archivos), ve siempre un cartel rojo con el tiempo de
-    sesión y puede quitar el control o cortar en cualquier momento.
+    sesión y puede quitar el control o cortar en cualquier momento (desde
+    el ícono de Puente Remoto junto al reloj).
   - Historial de auditoría que no se puede alterar sin que se note.
   - Configuración administrada por la empresa (política).
 
@@ -54,8 +55,10 @@ TeamViewer, con seguridad de nivel empresarial:
 ---------
   Para que te ayuden: pasá tu ID y la contraseña temporal. Al conectarse
   vas a ver quién es y podés elegir qué le permitís. Arriba de la
-  pantalla aparece un cartel rojo con "Permitir mouse y teclado" y
-  "Desconectar". La contraseña cambia después de cada sesión.
+  pantalla aparece un cartel rojo chico con quién te controla y el tiempo
+  (el que controla no lo ve). "Permitir mouse y teclado" y "Cortar la
+  sesión" están en el ícono de Puente Remoto junto al reloj. La contraseña
+  cambia después de cada sesión.
 
   Para controlar otra PC: escribí su ID (o IP en tu red), la contraseña
   y "Conectar". La pestaña "Libreta" guarda los equipos (marcá ★ los
@@ -82,6 +85,8 @@ ACTUALIZAR Y DESINSTALAR
   - Se actualiza solo: busca versiones nuevas al rato de abrir y cada 6 horas.
     Si la versión está firmada por su autor y no hay sesiones abiertas, se
     instala sola y se vuelve a abrir (Configuración > General para apagarlo).
+    Una versión SIN firma nunca se instala sola: avisa y se instala a mano.
+    (Para firmar las versiones, Fede ejecuta Firmar.cmd en su PC.)
   - A mano: menú Más > Buscar actualizaciones (o desde el ícono del reloj).
   - Desinstalar: menú Más > Desinstalar Puente Remoto (o desde
     Configuración de Windows > Aplicaciones instaladas).
@@ -172,6 +177,10 @@ ACTUALIZAR Y DESINSTALAR
   - Transferir archivos necesita el permiso "Transferir archivos": con él,
     el que controla ve las carpetas del otro equipo, le envía archivos y se
     los trae. Por ahora se pasan archivos (no carpetas completas).
+    Por seguridad nunca deja: carpetas de red, la carpeta de Windows, las
+    carpetas de Inicio (programas que arrancan solos) ni las carpetas de
+    Puente Remoto. Los archivos recibidos quedan marcados como descargados
+    (Windows avisa antes de abrir un programa).
   - Firewall: reglas sólo para redes Privadas/Dominio. Si tu red figura
     como Pública, cambiala a Privada o usá el servidor intermediario.
   Puertos: 47070 TCP (red local; si está ocupado, 47071 a 47079), 7071 UDP
@@ -180,7 +189,7 @@ ACTUALIZAR Y DESINSTALAR
 
 7. PRUEBAS
 ----------
-  La carpeta "pruebas" tiene la batería automática (115 verificaciones):
+  La carpeta "pruebas" tiene la batería automática (más de 170 verificaciones):
       %LOCALAPPDATA%\Programs\PuenteRemoto\venv\Scripts\python.exe pruebas\prueba_integral.py
 
 --------------------------------------------------------------

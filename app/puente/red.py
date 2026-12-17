@@ -20,6 +20,8 @@ PUERTO_DESCUBRIMIENTO = 7071
 PUERTO_DEFECTO = 47070
 PUERTOS_ALTERNATIVOS = 9        # si el puerto está ocupado se prueba con los 9 siguientes
 PREGUNTA = b"PUENTE-REMOTO-2?"
+# Conexiones entrantes por servidor intermediario atendidas a la vez (como en la red local)
+_CUPO_RELAY = threading.BoundedSemaphore(8)
 
 
 # ================================================================= directo
@@ -554,6 +556,15 @@ class ClienteRelay(threading.Thread):
                                            str(msg.get("origen", "internet"))[:64])).start()
 
     def _unir(self, token, origen):
+        if not _CUPO_RELAY.acquire(blocking=False):
+            log.warning("Demasiadas conexiones simultáneas por el servidor: se ignora una de %s", origen)
+            return
+        try:
+            self._unir_con_cupo(token, origen)
+        finally:
+            _CUPO_RELAY.release()
+
+    def _unir_con_cupo(self, token, origen):
         srv = self.srv
         try:
             sock = _abrir_relay(srv)

@@ -241,10 +241,10 @@ class Canal:
             self._ctr_tx += 1
             self._enviar_crudo_sin_lock(cifrado)
 
-    def recibir(self):
+    def recibir(self, maximo: int = MAX_MENSAJE):
         if self._aead_rx is None:
             raise ErrorProtocolo("Canal sin cifrar")
-        cifrado = self.recibir_crudo()
+        cifrado = self.recibir_crudo(maximo)
         try:
             claro = self._aead_rx.decrypt(self._nonce(self._ctr_rx), cifrado, None)
         except Exception:
@@ -257,8 +257,8 @@ class Canal:
     def enviar_json(self, tipo: bytes, obj):
         self.enviar(tipo, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
-    def recibir_json(self, tipo_esperado: bytes):
-        tipo, datos = self.recibir()
+    def recibir_json(self, tipo_esperado: bytes, maximo: int = MAX_MENSAJE):
+        tipo, datos = self.recibir(maximo)
         if tipo == T_INFO and tipo_esperado != T_INFO:
             info = cargar_json(datos)
             if not info.get("ok", False):
@@ -314,10 +314,23 @@ def _ids_pake(th0: bytes):
     return b"PR2-visor" + th0, b"PR2-anfitrion" + th0
 
 
+def _token(valor):
+    """Secreto de reconexión (32 bytes) o None si no vino o no es válido."""
+    if not isinstance(valor, str):
+        return None
+    try:
+        t = de_b64(valor)
+    except ErrorProtocolo:
+        return None
+    return t if len(t) == 32 else None
+
+
 def saludo_visor(canal: Canal, mi_nombre: str, mi_id: str, destino_id: str, password: str,
-                 verificar_identidad):
+                 verificar_identidad, token_reconexion: bytes = None):
     """Lado del que controla. verificar_identidad(id, nombre, clave_publica) debe
-    lanzar ErrorProtocolo si el usuario no confía. Devuelve la info del anfitrión."""
+    lanzar ErrorProtocolo si el usuario no confía. Devuelve la info del anfitrión.
+    token_reconexion: el secreto que dio el otro equipo en la sesión que se cortó
+    (así puede volver a entrar sin que lo tengan que aceptar de nuevo)."""
     priv, eph = _x25519()
     nonce_v = os.urandom(32)
     c1 = {"app": APP, "v": VERSION_PROTOCOLO, "rol": "visor", "nombre": mi_nombre[:64],
@@ -349,20 +362,24 @@ def saludo_visor(canal: Canal, mi_nombre: str, mi_id: str, destino_id: str, pass
     w = derivar_clave(password, sal, temporal)
     pake = SPAKE2_A(w, idA=_ids_pake(th0)[0], idB=_ids_pake(th0)[1])
     canal.enviar_json(T_AUTH, {"modo": "temporal" if temporal else "fija", "pake": b64(pake.start())})
-    resp = canal.recibir_json(T_AUTH)
+    resp = canal.recibir_json(T_AUTH, MAX_SALUDO)
     try:
         kp = pake.finish(de_b64(resp.get("pake")))
     except Exception:
         raise ErrorProtocolo("Autenticación inválida del otro equipo")
     conf_v, conf_a, sesion = _confirmaciones(kp, th0)
-    canal.enviar_json(T_AUTH, {"confirma": b64(_mac(conf_v, b"visor"))})
-    info = canal.recibir_json(T_INFO)
+    confirma = {"confirma": b64(_mac(conf_v, b"visor"))}
+    if token_reconexion:
+        confirma["reconexion"] = b64(token_reconexion)
+    canal.enviar_json(T_AUTH, confirma)
+    info = canal.recibir_json(T_INFO, MAX_SALUDO)
     if not info.get("ok"):
         raise ErrorProtocolo(str(info.get("motivo") or "Conexión rechazada"))
     if not hmac.compare_digest(de_b64(info.get("confirma")), _mac(conf_a, b"anfitrion")):
         raise ErrorProtocolo("El equipo remoto no pudo probar que conoce la contraseña. "
                              "Conexión cancelada.")
     canal.reclave(sesion, "visor")
+    info["token_reconexion"] = _token(info.pop("reconexion", None))
     info.update({"id": id_a, "nombre": nombre_a, "ident": ident})
     return info
 
@@ -370,8 +387,9 @@ def saludo_visor(canal: Canal, mi_nombre: str, mi_id: str, destino_id: str, pass
 class SaludoAnfitrion:
     """Resultado del saludo del lado controlado."""
 
-    def __init__(self, canal, nombre, id_visor, modo, conf_a, sesion):
+    def __init__(self, canal, nombre, id_visor, modo, conf_a, sesion, token_reconexion=None):
         self.canal = canal
+        self.token_reconexion = token_reconexion   # el que presentó el visor (o None)
         self.nombre_visor = nombre
         self.id_visor = id_visor
         self.modo = modo
@@ -421,7 +439,8 @@ def saludo_anfitrion(canal: Canal, identidad, mi_id: str, mi_nombre: str, sal: b
     k_va, k_av = _claves_canal(priv, eph_v, nonce_v, nonce_a, th0)
     canal.activar_cifrado(k_av, k_va)
 
-    pedido = canal.recibir_json(T_AUTH)
+    # hasta que se prueba la contraseña, mensajes chicos (nadie puede hacer reservar 16 MB)
+    pedido = canal.recibir_json(T_AUTH, MAX_SALUDO)
     modo = "temporal" if pedido.get("modo") == "temporal" else "fija"
     w = claves.get(modo) or os.urandom(32)      # sin clave configurada: falla igual
     pake = SPAKE2_B(w, idA=_ids_pake(th0)[0], idB=_ids_pake(th0)[1])
@@ -432,11 +451,11 @@ def saludo_anfitrion(canal: Canal, identidad, mi_id: str, mi_nombre: str, sal: b
         raise ErrorProtocolo("Autenticación inválida")
     canal.enviar_json(T_AUTH, {"pake": b64(msg_b)})
     conf_v, conf_a, sesion = _confirmaciones(kp, th0)
-    prueba = canal.recibir_json(T_AUTH)
+    prueba = canal.recibir_json(T_AUTH, MAX_SALUDO)
     if not hmac.compare_digest(de_b64(prueba.get("confirma")), _mac(conf_v, b"visor")):
         try:
             canal.enviar_json(T_INFO, {"ok": False, "motivo": "Contraseña incorrecta"})
         except OSError:
             pass
         raise ErrorAutenticacion("Contraseña incorrecta")
-    return SaludoAnfitrion(canal, nombre_v, id_v, modo, conf_a, sesion)
+    return SaludoAnfitrion(canal, nombre_v, id_v, modo, conf_a, sesion, _token(prueba.get("reconexion")))
