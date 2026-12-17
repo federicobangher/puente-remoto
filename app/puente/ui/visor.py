@@ -43,6 +43,42 @@ COMBOS = [
 ]
 
 
+class Ayuda:
+    """Cartelito que aparece al dejar el mouse sobre un botón."""
+
+    def __init__(self, widget, texto):
+        self.widget, self.texto, self.ventana, self._espera = widget, texto, None, None
+        widget.bind("<Enter>", self._programar, add="+")
+        widget.bind("<Leave>", self._ocultar, add="+")
+        widget.bind("<ButtonPress>", self._ocultar, add="+")
+
+    def _programar(self, _e=None):
+        self._ocultar()
+        self._espera = self.widget.after(500, self._mostrar)
+
+    def _mostrar(self):
+        self._espera = None
+        w = self.widget
+        v = tk.Toplevel(w)
+        v.overrideredirect(True)
+        v.attributes("-topmost", True)
+        tk.Label(v, text=self.texto, bg="#ffffff", fg="#000000", font=(T.FUENTE, 9),
+                 padx=6, pady=2, relief="solid", bd=1).pack()
+        v.geometry(f"+{w.winfo_rootx()}+{w.winfo_rooty() + w.winfo_height() + 4}")
+        self.ventana = v
+
+    def _ocultar(self, _e=None):
+        if self._espera is not None:
+            self.widget.after_cancel(self._espera)
+            self._espera = None
+        if self.ventana is not None:
+            try:
+                self.ventana.destroy()
+            except tk.TclError:
+                pass
+            self.ventana = None
+
+
 def vk_de_evento(ev) -> int:
     if ev.keysym in ("Control_R", "Alt_R", "Shift_R", "ISO_Level3_Shift"):
         return VK_POR_NOMBRE[ev.keysym]
@@ -153,6 +189,15 @@ class VentanaVisor(tk.Toplevel):
         self.btn_pc = ttk.Button(barra, text="Completa", style="Barra.TButton",
                                  command=self._alternar_pantalla_completa)
         self.btn_pc.pack(side="left", padx=4)
+        # Botón con cuatro cuadraditos blancos: abre el menú Inicio del equipo remoto
+        self._img_inicio = tk.PhotoImage(width=18, height=18)
+        for x0 in (1, 10):
+            for y0 in (1, 10):
+                self._img_inicio.put("#ffffff", to=(x0, y0, x0 + 7, y0 + 7))
+        self.btn_inicio = ttk.Button(barra, image=self._img_inicio, style="Barra.TButton",
+                                     command=self._menu_inicio)
+        self.btn_inicio.pack(side="left", padx=4)
+        Ayuda(self.btn_inicio, "Abrir el menú Inicio del equipo remoto")
 
         info = tk.Frame(self, bg=T.FONDO)
         info.pack(side="bottom", fill="x")
@@ -458,6 +503,10 @@ class VentanaVisor(tk.Toplevel):
             self.sesion.tecla(vk, False)
         self._teclas.clear()
 
+    def _menu_inicio(self):
+        self._soltar_teclas()
+        self._combo([0x5B])            # tecla Windows
+
     def _combo(self, vks):
         for vk in vks:
             self.sesion.tecla(vk, True)
@@ -500,6 +549,7 @@ class VentanaVisor(tk.Toplevel):
 
     def _aplicar_permisos(self, p):
         self.btn_archivos.state(["!disabled"] if p["archivos"] else ["disabled"])
+        self.btn_inicio.state(["!disabled"] if p["control"] else ["disabled"])
         if self.transferencia is not None:
             self.transferencia.permisos(p)
         self._menu.entryconfigure(2, state="normal" if p["portapapeles"] else "disabled")

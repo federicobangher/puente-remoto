@@ -174,6 +174,33 @@ jobs:
           print('Captura %.1f ms, preparar %.1f ms por imagen (%dx%d)' % (1000 * sum(x for x, _ in t) / len(t), 1000 * sum(y for _, y in t) / len(t), img.width, img.height))
           "@
 
+      # El cartel "Controlado por" se ve en el equipo pero no en la imagen que recibe el otro
+      - name: Cartel fuera de la captura (Windows)
+        shell: pwsh
+        run: |
+          python -c @"
+          import sys, time, tkinter as tk; sys.path.insert(0, 'app')
+          import mss
+          from puente import plataforma
+          r = tk.Tk(); r.withdraw()
+          def ventana(x):
+              v = tk.Toplevel(r); v.overrideredirect(True); v.attributes('-topmost', True)
+              v.configure(bg='#ff0000'); v.geometry(f'200x100+{x}+100'); v.update(); return v
+          a, b = ventana(100), ventana(400)
+          excluida = plataforma.excluir_de_captura(b)
+          for _ in range(30): r.update(); time.sleep(0.05)
+          with mss.MSS() as s:
+              img = s.grab({'left': 0, 'top': 0, 'width': 700, 'height': 300})
+          def rojo(x, y):
+              p = img.pixel(x, y); return p[0] > 200 and p[1] < 60 and p[2] < 60
+          print('excluida:', excluida, '| ventana normal en la captura:', rojo(200, 150), '| cartel en la captura:', rojo(500, 150))
+          if rojo(200, 150):
+              assert excluida and not rojo(500, 150), 'el cartel sale en la captura'
+              print('OK: el cartel no sale en la imagen')
+          else:
+              print('Este Windows de GitHub no captura ventanas: no se pudo comprobar')
+          "@
+
       # Instalación completa de verdad, como en cada PC (Windows PowerShell 5.1, como administrador)
       - name: Instalación y desinstalación reales
         shell: powershell

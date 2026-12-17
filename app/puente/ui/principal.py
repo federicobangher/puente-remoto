@@ -731,6 +731,7 @@ class App:
                 return
             if bloqueada:
                 self.banner_bloqueo.pack(fill="x", padx=12, pady=(0, 6))
+                self._desplegar_banner(True)
                 self.bandeja.avisar("Hay una ventana de administrador abierta: Windows no deja que te "
                                     "controlen. Tocá «Reiniciar como administrador».")
             else:
@@ -754,13 +755,25 @@ class App:
         self.en_gui(avisar)
 
     # ================================================================ cartel de sesión
+    # El cartel se ve en ESTE equipo (para saber que te están controlando), pero no
+    # sale en la imagen que recibe el otro (Windows 10 2004+). A los pocos segundos
+    # se achica a una pastilla chica arriba; con un clic se vuelve a desplegar.
+    ESPERA_ACHICAR_MS = 6000
+
     def _mostrar_banner(self, sesion):
         self._ocultar_banner()
         b = tk.Toplevel(self.root)
         b.overrideredirect(True)
         b.attributes("-topmost", True)
         b.configure(bg=T.ROJO)
-        fila = tk.Frame(b, bg=T.ROJO)
+        b._movido = False
+        b._plegar = None
+        self._banner_chico = tk.Label(b, text="", bg=T.ROJO, fg="#ffffff", font=(T.FUENTE, 9, "bold"),
+                                      cursor="hand2", padx=10, pady=1)
+        self._banner_chico.bind("<Button-1>", lambda e: self._desplegar_banner(True))
+        grande = tk.Frame(b, bg=T.ROJO)
+        self._banner_grande = grande
+        fila = tk.Frame(grande, bg=T.ROJO)
         fila.pack(padx=12, pady=6)
         self._lbl_banner = tk.Label(fila, text="", bg=T.ROJO, fg="#ffffff", font=(T.FUENTE, 10, "bold"))
         self._lbl_banner.pack(side="left")
@@ -773,8 +786,11 @@ class App:
         tk.Button(fila, text="Desconectar", bg="#ffffff", fg=T.ROJO_OSCURO, relief="flat",
                   activebackground="#eeeeee", font=(T.FUENTE, 9, "bold"), padx=10,
                   command=self.servicio.cortar_sesion).pack(side="left", padx=(14, 0))
-        self.banner_aviso = tk.Label(b, text="", bg=T.ROJO, fg="#ffffff", font=(T.FUENTE, 9), cursor="hand2")
-        self.banner_bloqueo = tk.Frame(b, bg=T.ROJO_OSCURO)
+        tk.Button(fila, text="▴", bg=T.ROJO, fg="#ffffff", relief="flat", bd=0, cursor="hand2",
+                  activebackground=T.ROJO_OSCURO, activeforeground="#ffffff", font=(T.FUENTE, 10, "bold"),
+                  command=lambda: self._desplegar_banner(False)).pack(side="left", padx=(10, 0))
+        self.banner_aviso = tk.Label(grande, text="", bg=T.ROJO, fg="#ffffff", font=(T.FUENTE, 9), cursor="hand2")
+        self.banner_bloqueo = tk.Frame(grande, bg=T.ROJO_OSCURO)
         tk.Label(self.banner_bloqueo, text="⚠  Windows no deja controlar una ventana de administrador",
                  bg=T.ROJO_OSCURO, fg="#ffffff", font=(T.FUENTE, 9, "bold")).pack(side="left", padx=8, pady=4)
         if self.puede_elevar:
@@ -782,22 +798,69 @@ class App:
                       fg=T.ROJO_OSCURO, relief="flat", font=(T.FUENTE, 9, "bold"), padx=8,
                       command=self.reiniciar_como_admin).pack(side="left", padx=(4, 8), pady=4)
         b._sesion = sesion
+        b._desplegado = None
         self.banner = b
         if sesion.bloqueada:
             self.banner_bloqueo.pack(fill="x", padx=12, pady=(0, 6))
         self._actualizar_banner(sesion)
-        b.update_idletasks()
-        b.geometry(f"+{(b.winfo_screenwidth() - b.winfo_reqwidth()) // 2}+0")
+        self._desplegar_banner(True)
+        b.bind("<Enter>", lambda e: self._programar_achicar(None))
+        b.bind("<Leave>", lambda e: self._programar_achicar(self.ESPERA_ACHICAR_MS))
+        self._programar_achicar(self.ESPERA_ACHICAR_MS)
+        b.after(60, lambda: b.winfo_exists() and plataforma.excluir_de_captura(b))
 
         def inicio(e):
             b._arr = (e.x_root - b.winfo_x(), e.y_root - b.winfo_y())
 
         def mover(e):
             dx, dy = getattr(b, "_arr", (0, 0))
+            b._movido = True
             b.geometry(f"+{e.x_root - dx}+{e.y_root - dy}")
-        for w in (b, fila, self._lbl_banner):
+        for w in (grande, fila, self._lbl_banner):
             w.bind("<ButtonPress-1>", inicio)
             w.bind("<B1-Motion>", mover)
+
+    def _desplegar_banner(self, desplegar):
+        b = self.banner
+        if b is None or not b.winfo_exists():
+            return
+        if not desplegar and b._sesion.bloqueada:
+            desplegar = True            # el aviso de la ventana de administrador no se esconde
+        if b._desplegado != desplegar:
+            b._desplegado = desplegar
+            if desplegar:
+                self._banner_chico.pack_forget()
+                self._banner_grande.pack()
+            else:
+                self._banner_grande.pack_forget()
+                self._banner_chico.pack()
+            b.update_idletasks()
+            if not b._movido:
+                b.geometry(f"+{(b.winfo_screenwidth() - b.winfo_reqwidth()) // 2}+0")
+        if desplegar:
+            self._programar_achicar(self.ESPERA_ACHICAR_MS)
+
+    def _programar_achicar(self, ms):
+        b = self.banner
+        if b is None or not b.winfo_exists():
+            return
+        if b._plegar is not None:
+            b.after_cancel(b._plegar)
+            b._plegar = None
+        if ms is not None:
+            b._plegar = b.after(ms, self._achicar_si_corresponde)
+
+    def _achicar_si_corresponde(self):
+        b = self.banner
+        if b is None or not b.winfo_exists():
+            return
+        b._plegar = None
+        x, y = b.winfo_pointerxy()
+        if b.winfo_rootx() <= x < b.winfo_rootx() + b.winfo_width() and \
+                b.winfo_rooty() <= y < b.winfo_rooty() + b.winfo_height():
+            self._programar_achicar(self.ESPERA_ACHICAR_MS)   # el mouse está encima: se espera
+            return
+        self._desplegar_banner(False)
 
     def _actualizar_banner(self, sesion):
         if self.banner is None or not self.banner.winfo_exists():
@@ -805,14 +868,16 @@ class App:
         if self._var_control.get() != sesion.permisos["control"]:
             self._var_control.set(sesion.permisos["control"])
         seg = int(time.time() - (sesion.inicio or time.time()))
-        self._lbl_banner.configure(text=f"●  Controlado por {sesion.nombre_visor}  ·  "
-                                        f"{seg // 3600:02d}:{seg % 3600 // 60:02d}:{seg % 60:02d}")
+        reloj = f"{seg // 3600:02d}:{seg % 3600 // 60:02d}:{seg % 60:02d}"
+        self._lbl_banner.configure(text=f"●  Controlado por {sesion.nombre_visor}  ·  {reloj}")
+        self._banner_chico.configure(text=f"●  {sesion.nombre_visor}  ·  {reloj}  ▾")
 
     def _aviso_banner(self, texto, carpeta):
         if self.banner is not None and self.banner.winfo_exists():
             self.banner_aviso.configure(text=f"{texto}  (clic para abrir la carpeta)")
             self.banner_aviso.bind("<Button-1>", lambda e: plataforma.abrir_carpeta(carpeta))
             self.banner_aviso.pack(pady=(0, 6))
+            self._desplegar_banner(True)
 
     def _ocultar_banner(self):
         if self.banner is not None:

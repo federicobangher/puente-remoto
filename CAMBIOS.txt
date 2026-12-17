@@ -1,6 +1,18 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.9.0  (diciembre 2026) - Cartel más discreto y botón del menú Inicio
+  - El cartel rojo "Controlado por ..." ya no aparece en la imagen que ve
+    el que controla (Windows 10 versión 2004 o más nueva): no tapa nada y
+    queda un solo botón "Desconectar", el de la barra de arriba.
+  - En el equipo controlado el cartel sigue estando (para saber que te
+    están controlando), pero a los 6 segundos se achica a una pastilla
+    chica arriba con el nombre y el tiempo. Con un clic se despliega
+    (Permitir mouse y teclado, Desconectar) y con "▴" se vuelve a
+    achicar. El aviso de ventana de administrador nunca se esconde.
+  - Nuevo botón con el ícono del menú Inicio al lado de "Completa": abre
+    el menú Inicio del equipo remoto.
+
 2.8.3  (diciembre 2026) - Instalación más rápida y sin pausas
   - La instalación se "trababa" y había que tocar una tecla: era la
     "edición rápida" de la ventana negra de Windows, que con un clic pausa

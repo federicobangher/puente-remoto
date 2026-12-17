@@ -224,9 +224,42 @@ def p_transferencia():
         falla("la ventana de archivos no se cerró bien")
 
 
+def p_banner_e_inicio():
+    # el cartel "Controlado por" se achica solo y se despliega con un clic
+    b = app.banner
+    fin = time.monotonic() + app.ESPERA_ACHICAR_MS / 1000 + 3
+    while time.monotonic() < fin and b._desplegado:
+        r.update()
+        time.sleep(0.05)
+    r.update()
+    if b._desplegado or not app._banner_chico.winfo_ismapped() or app._banner_grande.winfo_ismapped():
+        falla("el cartel no se achicó solo")
+    if b.winfo_height() > 30:
+        falla(f"el cartel achicado es muy alto ({b.winfo_height()} px)")
+    captura("4d_cartel_achicado")
+    app._banner_chico.event_generate("<Button-1>")
+    r.update()
+    if not app._banner_grande.winfo_ismapped():
+        falla("el cartel no se desplegó con un clic")
+    app._desplegar_banner(False)
+    r.update()
+    # botón del menú Inicio: manda la tecla Windows (apretar y soltar)
+    v = app.visores[0]
+    enviadas = []
+    real = v.sesion.tecla
+    v.sesion.tecla = lambda vk, abajo: (enviadas.append((vk, abajo)), real(vk, abajo))
+    v.btn_inicio.invoke()
+    v.sesion.tecla = real
+    if enviadas != [(0x5B, True), (0x5B, False)]:
+        falla(f"el botón del menú Inicio mandó {enviadas}")
+    if str(v.btn_inicio.winfo_manager()) != "pack" or v.btn_inicio.winfo_x() <= v.btn_pc.winfo_x():
+        falla("el botón del menú Inicio no está al lado de «Completa»")
+
+
 def p_solo_ver():
     p_diagnostico()
     p_transferencia()
+    p_banner_e_inicio()
     print("reconectado: cuadros", app.visores[0].sesion.cuadros)
     if sum(1 for t in threading.enumerate() if t.name == "video" and t.is_alive()) != 1:
         falla("quedó más de un hilo de video")

@@ -355,6 +355,33 @@ def cerrar_proceso(pid: int) -> bool:
     return ok
 
 
+# ------------------------------------------------------------------ fuera de la captura
+WDA_EXCLUDEFROMCAPTURE = 0x11
+
+
+def excluir_de_captura(ventana) -> bool:
+    """Hace que una ventana de tkinter se vea en el monitor pero NO en las capturas
+    de pantalla (Windows 10 2004 o más nuevo): así el cartel «Controlado por» no
+    tapa la imagen que ve el que controla. Devuelve False si Windows no lo permite."""
+    if not ES_WINDOWS:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        ventana.update_idletasks()
+        hwnd = int(ventana.wm_frame(), 16)
+        if not user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
+            log.info("Windows no deja excluir la ventana de la captura (error %s)", ctypes.get_last_error())
+            return False
+        return True
+    except Exception:
+        log.debug("excluir_de_captura falló", exc_info=True)
+        return False
+
+
 # ------------------------------------------------------------------ administrador
 def es_administrador() -> bool:
     """¿Este proceso corre con permisos de administrador (elevado)?"""
