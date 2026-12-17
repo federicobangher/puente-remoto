@@ -1095,9 +1095,50 @@ def prueba_renovacion():
     ok("contrasena_temporal_renovada" in eventos, "el cambio queda en el historial de auditoría")
 
 
+def prueba_pantalla_sin_numpy():
+    """En algunas PCs numpy no carga (DLL que no inicializa): el método sin
+    numpy tiene que encontrar exactamente los mismos cambios."""
+    import random
+    from puente import pantalla as PA
+    if PA.np is None:
+        ok(True, "pantalla sin numpy (PUENTE_SIN_NUMPY): toda la prueba corre con el método alternativo")
+        return
+    real = PA.np
+    azar = random.Random(7)
+    iguales = True
+    try:
+        for _ in range(120):
+            w, h = azar.choice([(1920, 1080), (1366, 768), (100, 70), (64, 64), (130, 1)])
+            a = Image.new("RGB", (w, h), (10, 20, 30))
+            b = a.copy()
+            px = b.load()
+            for _ in range(azar.randint(0, 40)):
+                x, y = azar.randrange(w), azar.randrange(h)
+                r, g, bb = px[x, y]
+                px[x, y] = (r, g, bb + 1) if azar.random() < .5 else (r + 1, g, bb)
+            PA.np = real
+            r1 = PA._rectangulos_cambiados(PA._como_enteros(b), PA._como_enteros(a))
+            PA.np = None
+            r2 = PA._rectangulos_cambiados(PA._como_enteros(b), PA._como_enteros(a))
+            iguales = iguales and r1 == r2
+        ok(iguales, "sin numpy detecta los mismos cambios de pantalla (hasta 1 de diferencia en un color)")
+        cod, esc = PA.Codificador(), PA.Escalador()
+        a = Image.new("RGB", (1000, 700), (0, 0, 0))
+        b = a.copy()
+        b.paste((255, 0, 0), (300, 200, 310, 210))
+        ok(len(cod.codificar(a, 70)[0]) > 0 and cod.codificar(a, 70) == ([], False)
+           and [r[:4] for r in cod.codificar(b, 70)[0]] == [(256, 192, 64, 64)],
+           "sin numpy el codificador manda sólo el mosaico que cambió")
+        esc.escalar(a, 500, 350)
+        ok(esc.escalar(b, 500, 350).getpixel((152, 102))[0] > 100, "sin numpy el escalado parcial sigue andando")
+    finally:
+        PA.np = real
+
+
 def main():
     registro.configurar(TMP, "prueba")
     print("A) Unidades")
+    prueba_pantalla_sin_numpy()
     ok(P.es_password_temporal("abcd-ef23") and P.es_password_temporal("ABCD EF23"), "formato temporal")
     ok(not P.es_password_temporal("MiClave2026!"), "clave fija no es temporal")
     ok(P.problemas_clave_fija("corta1") and not P.problemas_clave_fija("ClaveSegura2026"), "reglas de clave fija")

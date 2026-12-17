@@ -4,6 +4,6 @@ Herramienta creada por Federico Bangher.
 """
 APP = "PuenteRemoto"
 NOMBRE = "Puente Remoto"
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 VERSION_PROTOCOLO = 2
 FIRMA = "Herramienta creada por Federico Bangher"

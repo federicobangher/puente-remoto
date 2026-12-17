@@ -234,26 +234,54 @@ function Preparar-Entorno {
     if ($LASTEXITCODE -ne 0) { Fallar 'No se pudieron instalar las librerías (¿hay internet? ¿proxy? ¿el antivirus las bloqueó?).' }
 }
 
-function Probar-Librerias {
-    # Devuelve '' si todo importa bien; si no, el error de Python (para mostrarlo)
-    $salida = & $vpy -c "import mss, PIL, numpy, cryptography, spake2, tkinter; print('ok')" 2>&1
-    if ($LASTEXITCODE -eq 0) { return '' }
-    return (($salida | ForEach-Object { "$_" }) -join "`n")
+function Texto-Salida($salida) {
+    # PowerShell 5.1 envuelve cada línea de error de Python en un ErrorRecord
+    # ("System.Management.Automation.RemoteException"): se recupera el texto real.
+    $lineas = foreach ($l in $salida) {
+        if ($l -is [System.Management.Automation.ErrorRecord]) {
+            if ($l.TargetObject -is [string]) { $l.TargetObject } else { $l.Exception.Message }
+        } else { "$l" }
+    }
+    return (($lineas | Where-Object { $_ -ne 'System.Management.Automation.RemoteException' }) -join "`n")
 }
 
+function Probar-Librerias([string]$modulos) {
+    # Devuelve '' si todo importa bien; si no, el error de Python (para mostrarlo)
+    $salida = & $vpy -c "import $modulos; print('ok')" 2>&1
+    $codigo = $LASTEXITCODE
+    if ($codigo -eq 0) { return '' }
+    $texto = Texto-Salida $salida
+    if (-not $texto.Trim()) { $texto = "Python terminó con el código $codigo" }
+    return $texto
+}
+
+function Ultima-Linea([string]$t) {
+    return ($t -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1).Trim()
+}
+
+# numpy sólo acelera la detección de cambios de pantalla: si no carga, el programa
+# usa otro método casi igual de rápido. Las demás librerías sí son imprescindibles.
+$esenciales = 'mss, PIL, cryptography, spake2, tkinter'
 Preparar-Entorno
-$errorLib = Probar-Librerias
-if ($errorLib) {
-    Aviso 'Las librerías no cargaron. Se rehace el entorno desde cero y se prueba otra vez...'
-    Write-Host $errorLib -ForegroundColor DarkGray
+$errorLib = Probar-Librerias $esenciales
+$errorNumpy = Probar-Librerias 'numpy'
+if ($errorLib -or $errorNumpy) {
+    Aviso 'Algunas librerías no cargaron. Se rehace el entorno desde cero y se prueba otra vez...'
+    Write-Host ($(if ($errorLib) { $errorLib } else { $errorNumpy })) -ForegroundColor DarkGray
     Remove-Item "$destino\venv" -Recurse -Force -ErrorAction SilentlyContinue
     Preparar-Entorno
-    $errorLib = Probar-Librerias
+    $errorLib = Probar-Librerias $esenciales
+    $errorNumpy = Probar-Librerias 'numpy'
 }
 if ($errorLib) {
-    $ultima = ($errorLib -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
     Write-Host $errorLib -ForegroundColor DarkGray
-    Fallar "Las librerías no quedaron bien instaladas: $ultima"
+    Fallar "Las librerías no quedaron bien instaladas: $(Ultima-Linea $errorLib)"
+}
+if ($errorNumpy) {
+    $cpu = try { (Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Name.Trim() } catch { 'desconocido' }
+    Aviso "numpy no funciona en esta PC ($(Ultima-Linea $errorNumpy))"
+    Aviso "Procesador: $cpu"
+    Aviso 'No hace falta: Puente Remoto usa otro método para detectar los cambios de pantalla.'
 }
 Bien 'Librerías instaladas y verificadas'
 

@@ -51,6 +51,11 @@ jobs:
         run: python -m pyflakes app/puente_remoto.py app/puente servidor_relay/relay.py pruebas herramientas
       - name: Pruebas automáticas
         run: python pruebas/prueba_integral.py
+      - name: Pruebas automáticas sin numpy (PCs donde numpy no carga)
+        if: matrix.python == '3.15'
+        env:
+          PUENTE_SIN_NUMPY: '1'
+        run: python pruebas/prueba_integral.py
       - name: Prueba de la interfaz
         env:
           PYSTRAY_BACKEND: xorg
@@ -178,6 +183,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -ErrorAction SilentlyContinue; throw 'No rehízo un entorno roto' }
           if (-not (Select-String -Path (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -Pattern 'se rehace' -Quiet)) { throw 'No detectó el entorno de otro Python' }
           Write-Host 'Reinstalación encima y entorno roto: OK'
+          # numpy que no carga ("DLL load failed ... rutina de inicialización", como en algunas PCs):
+          # la instalación tiene que terminar bien, avisar, y el programa andar sin numpy
+          $falso = Join-Path $env:RUNNER_TEMP 'numpy_roto'
+          New-Item -ItemType Directory -Force -Path "$falso\numpy" | Out-Null
+          Set-Content -Path "$falso\numpy\__init__.py" -Encoding UTF8 -Value @(
+            'try:',
+            '    raise ImportError("DLL load failed while importing _multiarray_umath: Error en una rutina de inicialización de biblioteca de vínculos dinámicos (DLL).")',
+            'except ImportError as e:',
+            '    raise ImportError("\nIMPORTANT: PLEASE READ THIS\n\nOriginal error was: " + str(e)) from e')
+          $env:PYTHONPATH = $falso
+          & powershell -NoProfile -ExecutionPolicy Bypass -File instalador\instalar.ps1 -Silencioso -ArchivoEstado $estado
+          $codigo = $LASTEXITCODE
+          $registroInst = Get-Content (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -Raw -ErrorAction SilentlyContinue
+          if ($codigo -ne 0) { $registroInst; throw 'Con numpy roto la instalación tiene que terminar bien' }
+          if ($registroInst -notmatch 'numpy no funciona en esta PC') { $registroInst; throw 'No avisó que numpy no funciona' }
+          if ($registroInst -match 'System\.Management\.Automation\.RemoteException') { $registroInst; throw 'El error de Python se muestra con basura de PowerShell' }
+          if ($registroInst -notmatch 'rutina de inicializaci') { $registroInst; throw 'No muestra el error real de Python' }
+          & "$dest\venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$dest\app'); from puente import pantalla as PA; assert PA.np is None, 'numpy cargó'; from PIL import Image; k = PA.Codificador(); assert k.codificar(Image.new('RGB', (800, 600)), 70)[0]; import puente.ui.principal; print('programa sin numpy ok:', PA.ERROR_NUMPY)"
+          if ($LASTEXITCODE -ne 0) { throw 'El programa no anda sin numpy' }
+          Remove-Item Env:PYTHONPATH
+          Write-Host 'numpy roto: instalación con aviso y programa funcionando: OK'
           & "$dest\venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$dest\app'); import puente.ui.principal; print('módulos ok')"
           if ($LASTEXITCODE -ne 0) { throw 'El programa instalado no carga' }
           foreach ($t in @('Puente Remoto', 'Puente Remoto (segundo plano)', 'Puente Remoto (inicio con Windows)')) {

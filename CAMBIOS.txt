@@ -1,6 +1,20 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.8.2  (diciembre 2026) - Funciona aunque numpy no cargue en la PC
+  - En algunas PCs la librería numpy no arranca ("DLL load failed ...
+    rutina de inicialización de biblioteca") y el instalador se cortaba
+    con "Las librerías no quedaron bien instaladas". numpy sólo se usaba
+    para detectar qué partes de la pantalla cambiaron: ahora, si no carga,
+    Puente Remoto usa otro método (con Pillow) que encuentra exactamente
+    los mismos cambios y es casi igual de rápido.
+  - El instalador ya no se corta por numpy: avisa que no funciona en esa
+    PC, anota el procesador para el diagnóstico y sigue.
+  - Los errores de Python se ven limpios, sin las líneas
+    "System.Management.Automation.RemoteException".
+  - Las pruebas de GitHub ahora corren todas también sin numpy, y en
+    Windows se instala con un numpy roto a propósito.
+
 2.8.1  (diciembre 2026) - Arreglos del instalador
   - El instalador mostraba "Puente Remoto 2.6.1" aunque instalara una
     versión nueva (el número estaba escrito a mano). Ahora lo toma del

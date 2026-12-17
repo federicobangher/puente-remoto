@@ -10,10 +10,19 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops
 
 log = logging.getLogger("puente.pantalla")
+
+try:
+    if os.environ.get("PUENTE_SIN_NUMPY"):
+        raise ImportError("desactivado con PUENTE_SIN_NUMPY")
+    import numpy as np
+    ERROR_NUMPY = ""
+except Exception as e:   # p. ej. "DLL load failed" en algunas PCs: se sigue sin numpy
+    np = None
+    ERROR_NUMPY = (str(e).strip().splitlines() or [type(e).__name__])[-1]
+    log.warning("numpy no carga en esta PC (%s): se usa el método sin numpy", ERROR_NUMPY)
 
 MOSAICO = 64
 SIN_CURSOR = 0xFFFF
@@ -50,37 +59,77 @@ def _jpeg(img: Image.Image, calidad: int) -> bytes:
 
 
 def _como_enteros(img: Image.Image):
+    """Huella del cuadro para comparar con el anterior: matriz de numpy o, si
+    numpy no está disponible, una copia RGB de la imagen."""
+    if np is None:
+        return img.convert("RGB") if img.mode != "RGB" else img.copy()
     if img.mode != "RGBX":
         img = img.convert("RGBX")
     return np.asarray(img).view(np.uint32)[:, :, 0]
 
 
-def _rectangulos_cambiados(arr, anterior, unir_filas=True):
-    """Rectángulos (x, y, w, h) de los mosaicos que cambiaron, o None si cambió
-    más de la mitad (conviene mandar todo)."""
-    h, w = arr.shape
-    dif = arr != anterior
+def _dims(huella):
+    return huella.shape if np is not None and not isinstance(huella, Image.Image) else (huella.height, huella.width)
+
+
+def _guardar(anterior, huella):
+    """Guarda la huella nueva reusando la memoria de la anterior si se puede."""
+    if anterior is None or _dims(anterior) != _dims(huella):
+        return huella.copy()
+    if isinstance(huella, Image.Image):
+        return huella
+    np.copyto(anterior, huella)
+    return anterior
+
+
+def _mosaicos_cambiados(arr, anterior):
+    """Grilla [fila][columna] de mosaicos que cambiaron."""
+    h, w = _dims(arr)
     th, tw = -(-h // MOSAICO), -(-w // MOSAICO)
+    if isinstance(arr, Image.Image):
+        r, g, b = ImageChops.difference(arr, anterior).split()
+        dif = ImageChops.lighter(ImageChops.lighter(r, g), b)   # el mayor cambio de cada pixel
+        caja = dif.getbbox()
+        grilla = [[False] * tw for _ in range(th)]
+        if caja is None:
+            return grilla
+        for fy in range(caja[1] // MOSAICO, -(-caja[3] // MOSAICO)):
+            for fx in range(caja[0] // MOSAICO, -(-caja[2] // MOSAICO)):
+                x0, y0 = fx * MOSAICO, fy * MOSAICO
+                if dif.crop((x0, y0, min(w, x0 + MOSAICO), min(h, y0 + MOSAICO))).getbbox():
+                    grilla[fy][fx] = True
+        return grilla
+    dif = arr != anterior
     if h % MOSAICO or w % MOSAICO:
         relleno = np.zeros((th * MOSAICO, tw * MOSAICO), dtype=bool)
         relleno[:h, :w] = dif
         dif = relleno
-    cambiados = dif.reshape(th, MOSAICO, tw, MOSAICO).any(axis=(1, 3))
-    n = int(cambiados.sum())
+    return dif.reshape(th, MOSAICO, tw, MOSAICO).any(axis=(1, 3)).tolist()
+
+
+def _rectangulos_cambiados(arr, anterior, unir_filas=True):
+    """Rectángulos (x, y, w, h) de los mosaicos que cambiaron, o None si cambió
+    más de la mitad (conviene mandar todo)."""
+    h, w = _dims(arr)
+    grilla = _mosaicos_cambiados(arr, anterior)
+    th, tw = len(grilla), len(grilla[0]) if grilla else 0
+    n = sum(sum(fila) for fila in grilla)
     if n == 0:
         return []
     if n > 0.55 * th * tw:
         return None
     rects = []
-    for fila in np.flatnonzero(cambiados.any(axis=1)):
-        cols = np.flatnonzero(cambiados[fila])
+    for fila, valores in enumerate(grilla):
+        cols = [c for c, v in enumerate(valores) if v]
+        if not cols:
+            continue
         ini = prev = cols[0]
-        for c in list(cols[1:]) + [None]:
+        for c in cols[1:] + [None]:
             if c is not None and c == prev + 1:
                 prev = c
                 continue
-            x0, y0 = int(ini) * MOSAICO, int(fila) * MOSAICO
-            rects.append([x0, y0, min(w, (int(prev) + 1) * MOSAICO) - x0, min(h, y0 + MOSAICO) - y0])
+            x0, y0 = ini * MOSAICO, fila * MOSAICO
+            rects.append([x0, y0, min(w, (prev + 1) * MOSAICO) - x0, min(h, y0 + MOSAICO) - y0])
             if c is not None:
                 ini = prev = c
     if not unir_filas:
@@ -115,7 +164,7 @@ class Escalador:
             return img
         arr = _como_enteros(img)
         rects = None
-        if self.anterior is not None and self.anterior.shape == arr.shape and self.escalada.size == tam:
+        if self.anterior is not None and _dims(self.anterior) == _dims(arr) and self.escalada.size == tam:
             rects = _rectangulos_cambiados(arr, self.anterior)
         if rects is None:
             self.escalada = img.resize(tam, Image.BILINEAR)
@@ -130,10 +179,7 @@ class Escalador:
                 caja = (X0 / fx, Y0 / fy, min(float(w), X1 / fx), min(float(h), Y1 / fy))
                 trozo = img.resize((X1 - X0, Y1 - Y0), Image.BILINEAR, box=caja)
                 self.escalada.paste(trozo, (X0, Y0))
-        if self.anterior is None or self.anterior.shape != arr.shape:
-            self.anterior = arr.copy()
-        else:
-            np.copyto(self.anterior, arr)
+        self.anterior = _guardar(self.anterior, arr)
         return self.escalada
 
 
@@ -149,15 +195,15 @@ class Codificador:
         if img.mode != "RGBX":
             img = img.convert("RGBX")
         arr = _como_enteros(img)
-        h, w = arr.shape
-        if self.anterior is None or self.anterior.shape != arr.shape:
-            self.anterior = arr.copy()
+        h, w = _dims(arr)
+        if self.anterior is None or _dims(self.anterior) != _dims(arr):
+            self.anterior = _guardar(None, arr)
             rects, completo = None, True
         else:
             rects = _rectangulos_cambiados(arr, self.anterior)
             if rects == []:
                 return [], False
-            np.copyto(self.anterior, arr)
+            self.anterior = _guardar(self.anterior, arr)
             completo = rects is None
         if completo:
             rects = [[0, y, w, min(FRANJA, h - y)] for y in range(0, h, FRANJA)]
