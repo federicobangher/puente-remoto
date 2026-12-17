@@ -85,6 +85,22 @@ jobs:
           if ($mal -gt 0) { exit 1 }
           Write-Host 'Sintaxis correcta.'
 
+      # Sin "edición rápida": un clic en la ventana de la instalación ya no la pausa
+      - name: Consola sin edición rápida (instaladores)
+        shell: powershell
+        run: |
+          foreach ($f in @('instalador\instalar.ps1', 'instalador\desinstalar.ps1', 'servidor_relay\instalar_servidor_windows.ps1')) {
+            $t = Get-Content $f -Raw -Encoding UTF8
+            $ini = $t.IndexOf('function Sin-Edicion-Rapida')
+            $fin = $t.IndexOf('if (-not $Silencioso) { Sin-Edicion-Rapida }')
+            if ($ini -lt 0 -or $fin -lt $ini) { throw "Falta Sin-Edicion-Rapida en $f" }
+            Invoke-Expression $t.Substring($ini, $fin - $ini)
+            Sin-Edicion-Rapida
+          }
+          if (-not ('PuenteRemoto.Consola' -as [type])) { throw 'No se pudo preparar el control de la consola' }
+          $h = [PuenteRemoto.Consola]::GetStdHandle(-10)
+          Write-Host "Control de la consola listo (handle $h)"
+
       - name: Librerías con hashes verificados (como en cada PC)
         shell: pwsh
         run: |
@@ -163,7 +179,9 @@ jobs:
         shell: powershell
         run: |
           $estado = Join-Path $env:RUNNER_TEMP 'estado.json'
+          $reloj = [Diagnostics.Stopwatch]::StartNew()
           & powershell -NoProfile -ExecutionPolicy Bypass -File instalador\instalar.ps1 -Silencioso -ArchivoEstado $estado
+          Write-Host "Instalación nueva: $([int]$reloj.Elapsed.TotalSeconds) s"
           if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -ErrorAction SilentlyContinue; throw "El instalador terminó con código $LASTEXITCODE" }
           $r = Get-Content $estado -Raw | ConvertFrom-Json
           if ($r.resultado -ne 'ok') { throw "Estado de la instalación: $($r.resultado) $($r.mensaje)" }
@@ -175,8 +193,11 @@ jobs:
           if ($dv -ne $v) { throw "En Agregar o quitar programas figura $dv en vez de $v" }
           Write-Host "Versión correcta en el instalador y en Windows: $v"
           # Reinstalar encima (actualización): reusa el entorno si es del mismo Python
+          $reloj = [Diagnostics.Stopwatch]::StartNew()
           & powershell -NoProfile -ExecutionPolicy Bypass -File instalador\instalar.ps1 -Silencioso -ArchivoEstado $estado
+          Write-Host "Reinstalación encima: $([int]$reloj.Elapsed.TotalSeconds) s"
           if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -ErrorAction SilentlyContinue; throw 'Falló la reinstalación encima' }
+          if (-not (Select-String -Path (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -Pattern 'no hace falta descargarlas' -Quiet)) { throw 'Al reinstalar encima volvió a descargar las librerías' }
           # Entorno armado con OTRO Python (como el "sin GIL" de la misma carpeta): se tiene que rehacer solo
           Set-Content -Path "$dest\venv\pyvenv.cfg" -Value "home = C:\NoExiste`ninclude-system-site-packages = false`nversion = 3.0.0" -Encoding ASCII
           & powershell -NoProfile -ExecutionPolicy Bypass -File instalador\instalar.ps1 -Silencioso -ArchivoEstado $estado

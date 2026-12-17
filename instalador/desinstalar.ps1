@@ -7,6 +7,28 @@ $ErrorActionPreference = 'Continue'
 $destino = Join-Path $env:LOCALAPPDATA 'Programs\PuenteRemoto'
 $esAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
+# Edición rápida de la consola: con un clic en la ventana, Windows "selecciona" y
+# PAUSA el programa hasta que se toca una tecla (parecía trabado). Se desactiva.
+function Sin-Edicion-Rapida {
+    try {
+        if (-not ('PuenteRemoto.Consola' -as [type])) {
+            Add-Type -Namespace PuenteRemoto -Name Consola -ErrorAction Stop -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+'@
+        }
+        $h = [PuenteRemoto.Consola]::GetStdHandle(-10)
+        $modo = [uint32]0
+        if ([PuenteRemoto.Consola]::GetConsoleMode($h, [ref]$modo)) {
+            # ENABLE_EXTENDED_FLAGS (0x80) sí, ENABLE_QUICK_EDIT_MODE (0x40) no
+            $nuevo = [uint32]((([int64]$modo) -bor 0x80) -band (4294967295 - 0x40))
+            [void][PuenteRemoto.Consola]::SetConsoleMode($h, $nuevo)
+        }
+    } catch { }
+}
+if (-not $Silencioso) { Sin-Edicion-Rapida }
+
 if (-not $esAdmin -and -not $Silencioso) {
     # Se pide administrador sólo para borrar las reglas del firewall
     try {

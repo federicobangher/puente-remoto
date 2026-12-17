@@ -1,6 +1,19 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.8.3  (diciembre 2026) - Instalación más rápida y sin pausas
+  - La instalación se "trababa" y había que tocar una tecla: era la
+    "edición rápida" de la ventana negra de Windows, que con un clic pausa
+    el programa. Ahora se desactiva al instalar, desinstalar y al instalar
+    el servidor intermediario.
+  - Al reinstalar o actualizar, si las librerías ya están instaladas y
+    verificadas (mismo Python y misma lista), no se vuelven a descargar.
+  - Ya no se actualiza pip en cada instalación (no hacía falta).
+  - Si numpy no carga, ya no se rehace todo el entorno (no lo arreglaba).
+  - python.org se consulta una sola vez y con menos espera.
+  - Mensaje "Descargando e instalando las librerías..." para que se vea
+    que sigue trabajando.
+
 2.8.2  (diciembre 2026) - Funciona aunque numpy no cargue en la PC
   - En algunas PCs la librería numpy no arranca ("DLL load failed ...
     rutina de inicialización de biblioteca") y el instalador se cortaba

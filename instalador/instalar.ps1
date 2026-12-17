@@ -22,6 +22,28 @@ $esAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 try { Start-Transcript -Path $registroInst -Force | Out-Null } catch { }
 if (-not $Silencioso) { $Host.UI.RawUI.WindowTitle = $(if ($ArchivoEstado) { 'Actualizando Puente Remoto' } else { 'Instalador de Puente Remoto' }) }
 
+# Edición rápida de la consola: con un clic en la ventana, Windows "selecciona" y
+# PAUSA el programa hasta que se toca una tecla (parecía trabado). Se desactiva.
+function Sin-Edicion-Rapida {
+    try {
+        if (-not ('PuenteRemoto.Consola' -as [type])) {
+            Add-Type -Namespace PuenteRemoto -Name Consola -ErrorAction Stop -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+'@
+        }
+        $h = [PuenteRemoto.Consola]::GetStdHandle(-10)
+        $modo = [uint32]0
+        if ([PuenteRemoto.Consola]::GetConsoleMode($h, [ref]$modo)) {
+            # ENABLE_EXTENDED_FLAGS (0x80) sí, ENABLE_QUICK_EDIT_MODE (0x40) no
+            $nuevo = [uint32]((([int64]$modo) -bor 0x80) -band (4294967295 - 0x40))
+            [void][PuenteRemoto.Consola]::SetConsoleMode($h, $nuevo)
+        }
+    } catch { }
+}
+if (-not $Silencioso) { Sin-Edicion-Rapida }
+
 function Paso($t)   { Write-Host ''; Write-Host "==> $t" -ForegroundColor Red }
 function Bien($t)   { Write-Host "    $t" -ForegroundColor Green }
 function Aviso($t)  { Write-Host "    $t" -ForegroundColor Gray }
@@ -106,15 +128,19 @@ function Elegir-Python($lista) {
     } | Select-Object -First 1
 }
 
+$script:versionesPython = $null
 function Ultima-Python {
-    # Consulta en python.org cuál es la última versión estable publicada
+    # Consulta en python.org cuál es la última versión estable publicada (una sola vez)
+    if ($null -ne $script:versionesPython) { return $script:versionesPython }
+    $script:versionesPython = @()
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $rel = Invoke-RestMethod 'https://www.python.org/api/v2/downloads/release/?is_published=true&pre_release=false' -UseBasicParsing -TimeoutSec 30
+        $rel = Invoke-RestMethod 'https://www.python.org/api/v2/downloads/release/?is_published=true&pre_release=false' -UseBasicParsing -TimeoutSec 15
         $versiones = foreach ($x in $rel) {
             if ($x.name -match '^Python 3\.(\d+)\.(\d+)$') { [version]"3.$($matches[1]).$($matches[2])" }
         }
-        return @($versiones | Sort-Object -Descending -Unique)
+        $script:versionesPython = @($versiones | Sort-Object -Descending -Unique)
+        return $script:versionesPython
     } catch {
         Aviso "No se pudo consultar python.org: $($_.Exception.Message)"
         return @()
@@ -198,7 +224,7 @@ Paso 'Cerrando Puente Remoto si está abierto...'
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like '*puente_remoto.py*' -or $_.Name -eq 'PuenteRemoto.exe' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 700
+Start-Sleep -Milliseconds 300
 
 # ---------------------------------------------------------------- copiar
 Paso "Copiando archivos a $destino ..."
@@ -229,8 +255,9 @@ function Preparar-Entorno {
         & $py -m venv "$destino\venv"
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $vpy)) { Fallar 'No se pudo crear el entorno de Python.' }
     }
-    & $vpy -m pip install --disable-pip-version-check -q --upgrade pip
-    & $vpy -m pip install --disable-pip-version-check -q --require-hashes --only-binary=:all: -r "$destino\app\requirements.txt"
+    # Sin actualizar pip (no hace falta y sería una descarga sin verificar)
+    Aviso 'Descargando e instalando las librerías (puede tardar un par de minutos)...'
+    & $vpy -m pip install --disable-pip-version-check --no-input -q --require-hashes --only-binary=:all: -r "$destino\app\requirements.txt"
     if ($LASTEXITCODE -ne 0) { Fallar 'No se pudieron instalar las librerías (¿hay internet? ¿proxy? ¿el antivirus las bloqueó?).' }
 }
 
@@ -262,17 +289,28 @@ function Ultima-Linea([string]$t) {
 # numpy sólo acelera la detección de cambios de pantalla: si no carga, el programa
 # usa otro método casi igual de rápido. Las demás librerías sí son imprescindibles.
 $esenciales = 'mss, PIL, cryptography, spake2, tkinter'
-Preparar-Entorno
+# Si el entorno ya tiene exactamente estas librerías (mismo requirements.txt y mismo
+# Python), no se vuelve a descargar nada: sólo se comprueba que carguen.
+$marcaLibrerias = "$destino\venv\puente_librerias.txt"
+$huellaLibrerias = "$((Get-FileHash "$destino\app\requirements.txt" -Algorithm SHA256).Hash)|$($py.ToLower())"
+$yaListas = (Test-Path $vpy) -and (Test-Path $marcaLibrerias) -and
+            ("$(Get-Content $marcaLibrerias -Raw -ErrorAction SilentlyContinue)").Trim() -eq $huellaLibrerias
+if ($yaListas) {
+    Aviso 'Las librerías ya estaban instaladas y verificadas: no hace falta descargarlas.'
+} else {
+    Remove-Item $marcaLibrerias -Force -ErrorAction SilentlyContinue
+    Preparar-Entorno
+}
 $errorLib = Probar-Librerias $esenciales
-$errorNumpy = Probar-Librerias 'numpy'
-if ($errorLib -or $errorNumpy) {
+if ($errorLib) {
     Aviso 'Algunas librerías no cargaron. Se rehace el entorno desde cero y se prueba otra vez...'
-    Write-Host ($(if ($errorLib) { $errorLib } else { $errorNumpy })) -ForegroundColor DarkGray
+    Write-Host $errorLib -ForegroundColor DarkGray
     Remove-Item "$destino\venv" -Recurse -Force -ErrorAction SilentlyContinue
     Preparar-Entorno
     $errorLib = Probar-Librerias $esenciales
-    $errorNumpy = Probar-Librerias 'numpy'
 }
+# numpy: rehacer el entorno no lo arregla (es la PC, no la instalación), así que no se insiste
+$errorNumpy = Probar-Librerias 'numpy'
 if ($errorLib) {
     Write-Host $errorLib -ForegroundColor DarkGray
     Fallar "Las librerías no quedaron bien instaladas: $(Ultima-Linea $errorLib)"
@@ -283,6 +321,7 @@ if ($errorNumpy) {
     Aviso "Procesador: $cpu"
     Aviso 'No hace falta: Puente Remoto usa otro método para detectar los cambios de pantalla.'
 }
+Set-Content -Path $marcaLibrerias -Value $huellaLibrerias -Encoding ASCII
 Bien 'Librerías instaladas y verificadas'
 
 # ---------------------------------------------------------------- autoprueba
