@@ -9,8 +9,13 @@
 param([switch]$Silencioso, [switch]$Abrir, [switch]$Minimizado, [string]$ArchivoEstado = '')
 
 $ErrorActionPreference = 'Continue'
-$version = '2.6.1'
 $raiz = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+# La versión sale del propio programa (antes estaba escrita a mano y quedó en 2.6.1)
+$version = '?'
+try {
+    $m = Select-String -Path (Join-Path $raiz 'app\puente\__init__.py') -Pattern '^VERSION\s*=\s*"([^"]+)"' -ErrorAction Stop | Select-Object -First 1
+    if ($m) { $version = $m.Matches[0].Groups[1].Value }
+} catch { }
 $destino = Join-Path $env:LOCALAPPDATA 'Programs\PuenteRemoto'
 $registroInst = Join-Path $env:TEMP 'PuenteRemoto_instalacion.log'
 $esAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -208,22 +213,48 @@ Bien 'Listo'
 Paso 'Preparando el entorno de Python y las librerías (verificadas con SHA-256)...'
 $vpy = "$destino\venv\Scripts\python.exe"
 if (Test-Path $vpy) {
-    # si el entorno se armó con otro Python (por ejemplo uno más viejo), se rehace
-    $baseVenv = & $vpy -c "import sys,os; print(os.path.dirname(getattr(sys,'_base_executable',sys.executable)).lower())" 2>$null
-    if ($LASTEXITCODE -ne 0 -or "$baseVenv".Trim() -ne (Split-Path $py).ToLower()) {
+    # Se reusa sólo si se armó con ESTE mismo Python y no con la edición "sin GIL"
+    # (las dos pueden estar en la misma carpeta: python.exe y python3.15t.exe).
+    $infoVenv = & $vpy -c "import sys; print(getattr(sys,'_base_executable',sys.executable).lower()); print(1 if getattr(sys,'_is_gil_enabled',lambda: True)() else 0)" 2>$null
+    $mismo = ($LASTEXITCODE -eq 0 -and $infoVenv -and $infoVenv.Count -ge 2 -and
+              $infoVenv[0].Trim() -eq $py.ToLower() -and $infoVenv[1].Trim() -eq '1')
+    if (-not $mismo) {
         Aviso 'El entorno anterior usaba otro Python: se rehace con el elegido.'
         Remove-Item "$destino\venv" -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-if (-not (Test-Path $vpy)) {
-    & $py -m venv "$destino\venv"
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $vpy)) { Fallar 'No se pudo crear el entorno de Python.' }
+
+function Preparar-Entorno {
+    if (-not (Test-Path $vpy)) {
+        & $py -m venv "$destino\venv"
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $vpy)) { Fallar 'No se pudo crear el entorno de Python.' }
+    }
+    & $vpy -m pip install --disable-pip-version-check -q --upgrade pip
+    & $vpy -m pip install --disable-pip-version-check -q --require-hashes --only-binary=:all: -r "$destino\app\requirements.txt"
+    if ($LASTEXITCODE -ne 0) { Fallar 'No se pudieron instalar las librerías (¿hay internet? ¿proxy? ¿el antivirus las bloqueó?).' }
 }
-& $vpy -m pip install --disable-pip-version-check -q --upgrade pip
-& $vpy -m pip install --disable-pip-version-check -q --require-hashes --only-binary=:all: -r "$destino\app\requirements.txt"
-if ($LASTEXITCODE -ne 0) { Fallar 'No se pudieron instalar las librerías (¿hay internet? ¿proxy?).' }
-& $vpy -c "import mss, PIL, numpy, cryptography, spake2, tkinter" 2>$null
-if ($LASTEXITCODE -ne 0) { Fallar 'Las librerías no quedaron bien instaladas.' }
+
+function Probar-Librerias {
+    # Devuelve '' si todo importa bien; si no, el error de Python (para mostrarlo)
+    $salida = & $vpy -c "import mss, PIL, numpy, cryptography, spake2, tkinter; print('ok')" 2>&1
+    if ($LASTEXITCODE -eq 0) { return '' }
+    return (($salida | ForEach-Object { "$_" }) -join "`n")
+}
+
+Preparar-Entorno
+$errorLib = Probar-Librerias
+if ($errorLib) {
+    Aviso 'Las librerías no cargaron. Se rehace el entorno desde cero y se prueba otra vez...'
+    Write-Host $errorLib -ForegroundColor DarkGray
+    Remove-Item "$destino\venv" -Recurse -Force -ErrorAction SilentlyContinue
+    Preparar-Entorno
+    $errorLib = Probar-Librerias
+}
+if ($errorLib) {
+    $ultima = ($errorLib -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
+    Write-Host $errorLib -ForegroundColor DarkGray
+    Fallar "Las librerías no quedaron bien instaladas: $ultima"
+}
 Bien 'Librerías instaladas y verificadas'
 
 # ---------------------------------------------------------------- autoprueba

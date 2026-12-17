@@ -1,6 +1,18 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.8.1  (diciembre 2026) - Arreglos del instalador
+  - El instalador mostraba "Puente Remoto 2.6.1" aunque instalara una
+    versión nueva (el número estaba escrito a mano). Ahora lo toma del
+    programa, y también queda bien en "Agregar o quitar programas".
+  - "Las librerías no quedaron bien instaladas" en PCs que tienen Python
+    3.15 normal y "sin GIL" en la misma carpeta: el entorno armado con el
+    "sin GIL" se reusaba. Ahora se compara el Python exacto y se descarta
+    el "sin GIL"; si las librerías no cargan, el instalador rehace el
+    entorno desde cero una vez y, si igual falla, muestra el error real.
+  - Las pruebas de GitHub en Windows ahora incluyen Python 3.15, la
+    reinstalación encima y un entorno roto.
+
 2.8.0  (diciembre 2026) - Enviar y recibir archivos (como TightVNC)
   - Botón "Archivos" en la ventana remota: abre una ventana con este
     equipo a la izquierda y el equipo remoto a la derecha. Se navega por

@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        python: ['3.12', '3.14']
+        python: ['3.12', '3.14', '3.15']
     steps:
       # Acciones fijadas por su commit (una etiqueta se puede mover)
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -165,6 +165,19 @@ jobs:
           $dest = Join-Path $env:LOCALAPPDATA 'Programs\PuenteRemoto'
           $v = (Select-String -Path app/puente/__init__.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
           if (-not (Select-String -Path "$dest\app\puente\__init__.py" -Pattern "VERSION = `"$v`"" -Quiet)) { throw 'No quedó instalada esta versión' }
+          if ($r.version -ne $v) { throw "El instalador dice versión $($r.version) y el programa es $v" }
+          $dv = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PuenteRemoto').DisplayVersion
+          if ($dv -ne $v) { throw "En Agregar o quitar programas figura $dv en vez de $v" }
+          Write-Host "Versión correcta en el instalador y en Windows: $v"
+          # Reinstalar encima (actualización): reusa el entorno si es del mismo Python
+          & powershell -NoProfile -ExecutionPolicy Bypass -File instalador\instalar.ps1 -Silencioso -ArchivoEstado $estado
+          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -ErrorAction SilentlyContinue; throw 'Falló la reinstalación encima' }
+          # Entorno armado con OTRO Python (como el "sin GIL" de la misma carpeta): se tiene que rehacer solo
+          Set-Content -Path "$dest\venv\pyvenv.cfg" -Value "home = C:\NoExiste`ninclude-system-site-packages = false`nversion = 3.0.0" -Encoding ASCII
+          & powershell -NoProfile -ExecutionPolicy Bypass -File instalador\instalar.ps1 -Silencioso -ArchivoEstado $estado
+          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -ErrorAction SilentlyContinue; throw 'No rehízo un entorno roto' }
+          if (-not (Select-String -Path (Join-Path $env:TEMP 'PuenteRemoto_instalacion.log') -Pattern 'se rehace' -Quiet)) { throw 'No detectó el entorno de otro Python' }
+          Write-Host 'Reinstalación encima y entorno roto: OK'
           & "$dest\venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$dest\app'); import puente.ui.principal; print('módulos ok')"
           if ($LASTEXITCODE -ne 0) { throw 'El programa instalado no carga' }
           foreach ($t in @('Puente Remoto', 'Puente Remoto (segundo plano)', 'Puente Remoto (inicio con Windows)')) {
