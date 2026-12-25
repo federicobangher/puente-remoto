@@ -1,6 +1,15 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.9.2  (diciembre 2026) - Ventana de archivos siempre a la vista
+  - La ventana "Transferencia de archivos" queda atada al visor: siempre
+    encima de él (también en pantalla completa) y se minimiza junto con él,
+    así no queda escondida detrás.
+  - Arreglado: un archivo con fecha rara (anterior a 1970 o inválida) podía
+    romper toda la lista de una carpeta.
+  - Arreglado: abrir en "Este equipo" un disco que tarda en despertar o una
+    unidad de red desconectada congelaba el visor; ahora se lee aparte.
+
 2.9.1  (diciembre 2026) - Auditoría completa de seguridad (ver INFORME_AUDITORIA.txt)
   - Una versión nueva SIN firma ya no se instala sola: avisa y se instala
     a mano. (Para que vuelvan a instalarse solas: ejecutar Firmar.cmd.)

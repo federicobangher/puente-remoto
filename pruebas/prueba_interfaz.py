@@ -210,15 +210,32 @@ def p_transferencia():
         return
     t.geometry("1100x620+300+200")
     fin = time.monotonic() + 8
-    while time.monotonic() < fin and (not t.remoto.entradas and t.remoto.lbl_aviso.cget("text") in ("", "Cargando…")):
+    while time.monotonic() < fin and ((not t.remoto.entradas and t.remoto.lbl_aviso.cget("text") in ("", "Cargando…"))
+                                      or not t.local.entradas):
         r.update()
         time.sleep(0.05)
+    if str(t.transient()) != str(v):
+        falla("la ventana de archivos no está atada al visor (puede quedar escondida detrás)")
+    v._abrir_transferencia()
+    if v.transferencia is not t:
+        falla("tocar «Archivos» con la ventana abierta abrió otra en vez de traer la que estaba")
+    # un archivo con fecha rara o tamaño inválido no rompe la lista
+    t.remoto.mostrar({"ruta": "C:\\Prueba", "padre": None, "entradas": [
+        {"n": "viejo.txt", "t": 10, "m": -99999999999}, {"n": "raro.bin", "t": "x", "m": "y"},
+        {"n": "bien.txt", "t": 2048, "m": 1766000000}]})
+    if len(t.remoto.lista.get_children()) != 4:
+        falla("una fecha rara rompió la lista de archivos")
     if not t.remoto.entradas and not t.remoto.lbl_aviso.cget("text"):
         falla("la ventana de archivos no mostró las carpetas del otro equipo")
     if not t.local.entradas:
         falla("la ventana de archivos no mostró las carpetas de este equipo")
     print("transferencia: remoto", len(t.remoto.entradas), "lugares; aviso:", t.remoto.lbl_aviso.cget("text"))
     captura("4c_transferencia")
+    t.abrir_remoto("")
+    fin = time.monotonic() + 8
+    while time.monotonic() < fin and t.remoto.ruta:
+        r.update()
+        time.sleep(0.05)
     t.cerrar()
     if v.transferencia is not None:
         falla("la ventana de archivos no se cerró bien")

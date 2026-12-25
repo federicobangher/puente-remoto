@@ -4,6 +4,7 @@ izquierda, el equipo remoto a la derecha, «Enviar >>» y «<< Recibir» en el m
 Herramienta creada por Federico Bangher.
 """
 import os
+import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -123,8 +124,8 @@ class Panel:
                 icono = self.iconos["unidad" if not self.ruta and e.get("r") == nombre else "carpeta"]
                 tam = "<Carpeta>" if self.ruta else ""
             else:
-                icono, tam = self.iconos["archivo"], A.tamano_legible(int(e.get("t", 0)))
-            mod = time.strftime("%d/%m/%Y %H:%M", time.localtime(e["m"])) if e.get("m") else ""
+                icono, tam = self.iconos["archivo"], _tamano(e.get("t"))
+            mod = _fecha(e.get("m"))
             self.lista.insert("", "end", iid=str(i), text="  " + nombre, image=icono, values=(tam, mod))
         aviso = r.get("error") or ("Se muestran los primeros 10.000 elementos" if r.get("truncado") else "")
         self.lbl_aviso.configure(text=aviso)
@@ -152,9 +153,28 @@ class Panel:
         return r + nombre if r.endswith(("\\", "/")) else r + sep + nombre
 
 
+def _tamano(valor):
+    try:
+        return A.tamano_legible(max(0, int(valor or 0)))
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
+def _fecha(valor):
+    """Fecha de modificación; un archivo con una fecha rara (anterior a 1970, o
+    inválida) no tiene que romper toda la lista."""
+    try:
+        return time.strftime("%d/%m/%Y %H:%M", time.localtime(float(valor))) if valor else ""
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
 class VentanaTransferencia(tk.Toplevel):
     def __init__(self, visor, sesion, en_ui):
         super().__init__(visor)
+        # atada al visor: siempre queda encima de él (también en pantalla completa)
+        # y se minimiza junto con él, así no queda escondida detrás
+        self.transient(visor)
         self.visor = visor
         self.sesion = sesion
         self.en_ui = en_ui
@@ -166,6 +186,7 @@ class VentanaTransferencia(tk.Toplevel):
         self._esperando = None          # (pedido, momento) del último listado remoto
         self._subidas_pendientes = 0
         self._recibiendo = False
+        self._pedido_local = 0
         self._construir()
         sesion.al_lista = lambda r: en_ui(lambda: self._lista_remota(r))
         sesion.al_bajada = lambda ok, m, ruta: en_ui(lambda: self._resultado_bajada(ok, m, ruta))
@@ -207,9 +228,22 @@ class VentanaTransferencia(tk.Toplevel):
 
     # ------------------------------------------------------------ este equipo
     def abrir_local(self, ruta):
+        """En otro hilo: un disco que tarda en despertar o una unidad de red
+        desconectada no congela el visor."""
         if ruta == "Este equipo":
             ruta = ""
-        self.local.mostrar(A.listar(ruta))
+        self._pedido_local += 1
+        pedido = self._pedido_local
+        self.local.aviso("Cargando…")
+
+        def trabajo():
+            r = A.listar(ruta)
+            self.en_ui(lambda: self._lista_local(pedido, r))
+        threading.Thread(target=trabajo, daemon=True, name="transferencia-local").start()
+
+    def _lista_local(self, pedido, r):
+        if pedido == self._pedido_local and self.winfo_exists():
+            self.local.mostrar(r)
 
     def subir_local(self):
         if self.local.ruta:
