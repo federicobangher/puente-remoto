@@ -1216,11 +1216,53 @@ def prueba_endurecimiento():
     ok(not ACT.firma_comprobable({"url_firma": None}), "una versión sin firma nunca se instala sola")
 
 
+def prueba_teclado():
+    """Lo que manda el visor según lo que informa Windows (visto en un Windows real)."""
+    from puente.ui.visor import Teclado
+    enviadas, igualadas = [], []
+    t = Teclado(lambda vk, a: enviadas.append((vk, a)), lambda: {"mayus": True, "num": False, "despl": False},
+                igualadas.append)
+    # Windows: apretar Shift derecho dice "Shift_R", soltarlo dice "Shift_L"
+    t.evento(True, "Shift_R", 16, windows=True)
+    t.evento(False, "Shift_L", 16, windows=True)
+    ok(enviadas == [(0xA1, True), (0xA1, False)] and not t.abajo,
+       f"Shift derecho: se suelta el mismo que se apretó ({enviadas})")
+    enviadas.clear()
+    t.evento(True, "Shift_L", 16, windows=True)
+    t.evento(True, "A", 65, windows=True)
+    t.evento(False, "A", 65, windows=True)
+    t.evento(False, "Shift_L", 16, windows=True)
+    ok(enviadas == [(0x10, True), (0x41, True), (0x41, False), (0x10, False)], "Shift + A normal")
+    enviadas.clear()
+    t.evento(True, "Control_R", 17, windows=True)
+    t.evento(False, "Control_L", 17, windows=True)
+    ok(enviadas == [(0xA3, True), (0xA3, False)], "Ctrl derecho también")
+    enviadas.clear()
+    t.evento(True, "Caps_Lock", 20, windows=True)
+    t.evento(False, "Caps_Lock", 20, windows=True)
+    t.evento(True, "Num_Lock", 144, windows=True)
+    ok(not enviadas and len(igualadas) == 3 and igualadas[0]["mayus"] is True,
+       "Bloq Mayús y Bloq Num no se mandan como teclas: se igualan las luces")
+    t.evento(True, "??", 255, windows=True)
+    t.evento(False, "??", 255, windows=True)
+    ok(not enviadas, "la tecla Fn (sin código) no se manda")
+    t.evento(True, "Shift_R", 16, windows=True)
+    t.soltar_todo()
+    ok(enviadas == [(0xA1, True), (0xA1, False)] and not t.abajo, "al perder el foco se suelta todo")
+    # con un equipo viejo (no entiende igualar) Bloq Mayús se manda como antes
+    viejo = []
+    tv = Teclado(lambda vk, a: viejo.append((vk, a)), lambda: {"mayus": True}, None)
+    tv.evento(True, "Caps_Lock", 20, windows=True)
+    tv.evento(False, "Caps_Lock", 20, windows=True)
+    ok(viejo == [(0x14, True), (0x14, False)], "con un equipo viejo Bloq Mayús se manda como tecla")
+
+
 def main():
     registro.configurar(TMP, "prueba")
     print("A) Unidades")
     prueba_pantalla_sin_numpy()
     prueba_endurecimiento()
+    prueba_teclado()
     ok(P.es_password_temporal("abcd-ef23") and P.es_password_temporal("ABCD EF23"), "formato temporal")
     ok(not P.es_password_temporal("MiClave2026!"), "clave fija no es temporal")
     ok(P.problemas_clave_fija("corta1") and not P.problemas_clave_fija("ClaveSegura2026"), "reglas de clave fija")
@@ -1327,6 +1369,19 @@ def main():
     ok(esperar(lambda: len(entrada.registro) >= 7), "llega mouse y teclado")
     reg = entrada.registro[:]
     ok(reg[0] == ("mover", 1920, 0) and reg[1] == ("mover", 3839, 1079), "coordenadas en monitor 2")
+
+    # luces de Bloq Mayús / Num: el otro equipo se iguala a las del que controla
+    ok(s.entiende_bloqueos(), "el otro equipo entiende igualar Bloq Mayús / Num")
+    entrada.bloqueos = {0x14: False, 0x90: True}
+    antes = len(entrada.registro)
+    s.igualar_bloqueos({"mayus": True, "num": True, "despl": False})
+    ok(esperar(lambda: entrada.bloqueos.get(0x14) is True), "prende Bloq Mayús para igualar")
+    ok(entrada.bloqueos.get(0x90) is True and not entrada.bloqueos.get(0x91), "no toca lo que ya estaba igual")
+    ok([r for r in entrada.registro[antes:] if r[0] == "tecla"] == [("tecla", 0x14, True), ("tecla", 0x14, False)],
+       "lo hace tocando la tecla una sola vez (apretar y soltar)")
+    s.igualar_bloqueos({"mayus": False, "num": False})
+    ok(esperar(lambda: entrada.bloqueos.get(0x14) is False and entrada.bloqueos.get(0x90) is False),
+       "apaga Bloq Mayús y Bloq Num (ya no queda todo en mayúscula)")
 
     s.portapapeles("texto ñ copiado")
     ok(esperar(lambda: ui.portapapeles == ["texto ñ copiado"]), "portapapeles")

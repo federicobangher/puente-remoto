@@ -11,7 +11,7 @@ from PIL import Image, ImageTk
 
 from .. import VERSION
 from ..pantalla import CALIDADES
-from ..plataforma import abrir_carpeta, carpeta_capturas
+from ..plataforma import BLOQUEOS, abrir_carpeta, carpeta_capturas, estado_bloqueos
 from . import tema as T
 from .transferencia import VentanaTransferencia
 
@@ -79,16 +79,75 @@ class Ayuda:
             self.ventana = None
 
 
-def vk_de_evento(ev) -> int:
-    if ev.keysym in ("Control_R", "Alt_R", "Shift_R", "ISO_Level3_Shift"):
-        return VK_POR_NOMBRE[ev.keysym]
-    if sys.platform == "win32" and 0 < ev.keycode < 256:
-        return ev.keycode
-    if ev.keysym in VK_POR_NOMBRE:
-        return VK_POR_NOMBRE[ev.keysym]
-    if len(ev.keysym) == 1 and ev.keysym.isalnum():
-        return ord(ev.keysym.upper())
+def vk_de(keysym: str, keycode: int, windows: bool = sys.platform == "win32") -> int:
+    if keysym in ("Control_R", "Alt_R", "Shift_R", "ISO_Level3_Shift"):
+        return VK_POR_NOMBRE[keysym]
+    if windows and 0 < keycode < 256:
+        return keycode
+    if keysym in VK_POR_NOMBRE:
+        return VK_POR_NOMBRE[keysym]
+    if len(keysym) == 1 and keysym.isalnum():
+        return ord(keysym.upper())
     return 0
+
+
+def vk_de_evento(ev) -> int:
+    return vk_de(ev.keysym, ev.keycode)
+
+
+# Shift, Ctrl y Alt: cada uno con su versión genérica, izquierda y derecha
+FAMILIAS = ({0x10, 0xA0, 0xA1}, {0x11, 0xA2, 0xA3}, {0x12, 0xA4, 0xA5})
+VK_BLOQUEO = set(BLOQUEOS.values())
+
+
+class Teclado:
+    """Traduce las teclas del visor a lo que se manda al otro equipo.
+
+    - Windows avisa "Shift derecho apretado" pero al soltarlo dice "Shift
+      izquierdo": el otro equipo se quedaba con el Shift derecho apretado (todo
+      en mayúscula). Al soltar un Shift, Ctrl o Alt se suelta el que estaba
+      apretado de esa familia.
+    - Bloq Mayús, Bloq Num y Bloq Despl no se reenvían como teclas: se manda cómo
+      quedaron las luces acá y el otro equipo se iguala. Así nunca se desfasan.
+    - La tecla Fn de las notebooks (y teclas sin código) no se manda.
+    """
+
+    def __init__(self, enviar, bloqueos_locales=None, igualar=None):
+        self.enviar = enviar                    # enviar(vk, abajo)
+        self.bloqueos_locales = bloqueos_locales
+        self.igualar = igualar                  # None: el otro equipo no lo entiende (versión vieja)
+        self.abajo = set()
+
+    def evento(self, abajo: bool, keysym: str, keycode: int, windows: bool = sys.platform == "win32"):
+        vk = vk_de(keysym, keycode, windows)
+        if not vk or vk == 0xFF:
+            return
+        if vk in VK_BLOQUEO and self.sincronizar():
+            return
+        if abajo:
+            self.abajo.add(vk)
+            self.enviar(vk, True)
+            return
+        familia = next((f for f in FAMILIAS if vk in f), None)
+        sueltas = [v for v in self.abajo if v in familia] if familia else []
+        for v in sueltas or [vk]:
+            self.abajo.discard(v)
+            self.enviar(v, False)
+
+    def sincronizar(self) -> bool:
+        """Manda cómo están las luces de este teclado. False si no se puede."""
+        if self.igualar is None or self.bloqueos_locales is None:
+            return False
+        estado = self.bloqueos_locales()
+        if estado is None:
+            return False
+        self.igualar(estado)
+        return True
+
+    def soltar_todo(self):
+        for v in list(self.abajo):
+            self.enviar(v, False)
+        self.abajo.clear()
 
 
 class VentanaVisor(tk.Toplevel):
@@ -113,7 +172,8 @@ class VentanaVisor(tk.Toplevel):
         self._dibujo_ms = 0.0
         self._diag = None
         self._mov_pendiente = None
-        self._teclas = set()
+        self.teclado = Teclado(sesion.tecla, estado_bloqueos,
+                               sesion.igualar_bloqueos if sesion.entiende_bloqueos() else None)
         self._cerrando = False
         self._pantalla_completa = False
         self._resize_id = None
@@ -241,6 +301,7 @@ class VentanaVisor(tk.Toplevel):
         lz.bind("<Enter>", self._al_entrar)
         lz.bind("<Leave>", self._al_salir)
         lz.bind("<FocusOut>", lambda e: self._soltar_teclas())
+        lz.bind("<FocusIn>", lambda e: self.teclado.sincronizar())
 
     # ------------------------------------------------------------ bucle
     def _tick(self):
@@ -485,23 +546,15 @@ class VentanaVisor(tk.Toplevel):
 
     # ------------------------------------------------------------ teclado
     def _al_tecla_abajo(self, ev):
-        vk = vk_de_evento(ev)
-        if vk:
-            self._teclas.add(vk)
-            self.sesion.tecla(vk, True)
+        self.teclado.evento(True, ev.keysym, ev.keycode)
         return "break"
 
     def _al_tecla_arriba(self, ev):
-        vk = vk_de_evento(ev)
-        if vk:
-            self._teclas.discard(vk)
-            self.sesion.tecla(vk, False)
+        self.teclado.evento(False, ev.keysym, ev.keycode)
         return "break"
 
     def _soltar_teclas(self):
-        for vk in list(self._teclas):
-            self.sesion.tecla(vk, False)
-        self._teclas.clear()
+        self.teclado.soltar_todo()
 
     def _menu_inicio(self):
         self._soltar_teclas()
@@ -554,6 +607,7 @@ class VentanaVisor(tk.Toplevel):
             self.transferencia.permisos(p)
         self._menu.entryconfigure(2, state="normal" if p["portapapeles"] else "disabled")
         if p["control"]:
+            self.after(200, self.teclado.sincronizar)
             self.lbl_modo.pack_forget()
             self.lienzo.configure(cursor="arrow")
         else:

@@ -14,6 +14,20 @@ ES_WINDOWS = sys.platform == "win32"
 VK_EXTENDIDAS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E,
                  0x5B, 0x5C, 0x5D, 0x6F, 0x90, 0xA3, 0xA5}
 VK_MODIFICADORES = {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
+# Teclas de bloqueo: no se reenvían como teclas sino como "cómo tienen que estar las luces"
+BLOQUEOS = {"mayus": 0x14, "num": 0x90, "despl": 0x91}
+
+
+def estado_bloqueos():
+    """Cómo están Bloq Mayús, Bloq Num y Bloq Despl en ESTE equipo (None si no se sabe)."""
+    if not ES_WINDOWS:
+        return None
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        return {nombre: bool(u.GetKeyState(vk) & 1) for nombre, vk in BLOQUEOS.items()}
+    except Exception:
+        return None
 
 
 def activar_dpi():
@@ -554,6 +568,7 @@ class EntradaNula:
     def __init__(self):
         self.registro = []
         self.bloqueada = False          # para pruebas: simula UIPI
+        self.bloqueos = {}              # para pruebas: luces de Bloq Mayús / Num / Despl
 
     def ventana_elevada(self):
         return self.bloqueada
@@ -569,6 +584,11 @@ class EntradaNula:
 
     def tecla(self, vk, abajo):
         self.registro.append(("tecla", vk, abajo))
+        if abajo and vk in BLOQUEOS.values():
+            self.bloqueos[vk] = not self.bloqueos.get(vk, False)
+
+    def bloqueo(self, vk):
+        return self.bloqueos.get(vk, False)
 
     def cursor(self):
         return None
@@ -666,6 +686,10 @@ if ES_WINDOWS:
             inp = INPUT(type=1)
             inp.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
             self._enviar(inp)
+
+        def bloqueo(self, vk):
+            """¿Está prendida esa luz (Bloq Mayús, Num o Despl) en este equipo?"""
+            return bool(_user32.GetKeyState(vk) & 1)
 
         def cursor(self):
             p = wintypes.POINT()

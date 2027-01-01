@@ -240,6 +240,17 @@ class SesionVisor:
         if self.permisos["control"]:
             self.enviar(P.T_TECLA, struct.pack("!HB", vk, 1 if abajo else 0))
 
+    def entiende_bloqueos(self) -> bool:
+        """El otro equipo iguala las luces de Bloq Mayús / Num / Despl (2.9.3 o más nueva)."""
+        try:
+            return tuple(int(x) for x in self.version_remota.split(".")[:3]) >= (2, 9, 3)
+        except ValueError:
+            return False
+
+    def igualar_bloqueos(self, estado: dict):
+        if self.permisos["control"] and estado:
+            self.enviar(P.T_BLOQUEOS, json.dumps({k: bool(v) for k, v in estado.items()}).encode())
+
     def fijar_params(self, **params):
         self.enviar(P.T_PARAMS, json.dumps(params).encode("utf-8"))
 

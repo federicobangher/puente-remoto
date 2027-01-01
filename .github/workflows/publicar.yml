@@ -174,10 +174,10 @@ jobs:
           print('Captura %.1f ms, preparar %.1f ms por imagen (%dx%d)' % (1000 * sum(x for x, _ in t) / len(t), 1000 * sum(y for _, y in t) / len(t), img.width, img.height))
           "@
 
-      - name: Diagnóstico de teclas (Bloq Mayús, Bloq Num, Shift)
-        continue-on-error: true
+      # Teclas apretadas de verdad: Shift derecho, Bloq Mayús, Bloq Num, Alt sola, Fn
+      - name: Teclado real (Windows)
         timeout-minutes: 3
-        run: python -u pruebas/diagnostico_teclas.py
+        run: python -u pruebas/prueba_teclado_windows.py
 
       # El cartel "Controlado por" se ve en el equipo pero no en la imagen que recibe el otro
       - name: Cartel fuera de la captura (Windows)

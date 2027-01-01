@@ -44,6 +44,7 @@ T_MOV = b"m"
 T_BOTON = b"b"
 T_RUEDA = b"w"
 T_TECLA = b"k"
+T_BLOQUEOS = b"B"          # visor -> anfitrión: {"mayus", "num", "despl"} cómo están sus luces (2.9.3+)
 T_PORTAPAPELES = b"C"
 T_ARCH_INICIO = b"S"
 T_ARCH_DATOS = b"D"

@@ -11,7 +11,7 @@ from . import VERSION
 from . import archivos as A
 from . import protocolo as P
 from .pantalla import Adaptador, Captura, Codificador, Escalador, empaquetar_cuadro
-from .plataforma import (carpeta_recibidos, crear_entrada, espacio_libre, mantener_despierto,
+from .plataforma import (BLOQUEOS, carpeta_recibidos, crear_entrada, espacio_libre, mantener_despierto,
                          marcar_como_de_otro_equipo)
 from .registro import auditar
 
@@ -395,6 +395,9 @@ class SesionAnfitrion:
                     self._entrada(tipo, datos)
                     if tipo != P.T_MOV:
                         self._despertar.set()
+            elif tipo == P.T_BLOQUEOS:
+                if self.permisos["control"]:
+                    self._igualar_bloqueos(P.cargar_json(datos))
             elif tipo == P.T_ACK:
                 n = struct.unpack("!H", datos)[0] if len(datos) == 2 else 1
                 self._adaptador.confirmados(n)
@@ -449,6 +452,19 @@ class SesionAnfitrion:
             if 0 < vk < 256:
                 self.entrada.tecla(vk, bool(abajo))
                 (self._teclas_abajo.add if abajo else self._teclas_abajo.discard)(vk)
+
+    def _igualar_bloqueos(self, deseado: dict):
+        """Deja Bloq Mayús, Bloq Num y Bloq Despl como los tiene el que controla:
+        así no se desfasan (y no queda todo en mayúscula sin poder sacarlo)."""
+        for nombre, vk in BLOQUEOS.items():
+            if nombre not in deseado or not hasattr(self.entrada, "bloqueo"):
+                continue
+            try:
+                if bool(deseado[nombre]) != self.entrada.bloqueo(vk):
+                    self.entrada.tecla(vk, True)
+                    self.entrada.tecla(vk, False)
+            except Exception:
+                log.debug("no se pudo igualar %s", nombre, exc_info=True)
 
     def _fijar_params(self, nuevos: dict):
         try:

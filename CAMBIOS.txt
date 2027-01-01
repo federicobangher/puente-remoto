@@ -1,6 +1,19 @@
 ﻿PUENTE REMOTO - HISTORIAL DE CAMBIOS
 Herramienta creada por Federico Bangher
 
+2.9.3  (enero 2027) - Teclado: ya no quedan teclas "apretadas"
+  - Arreglado: el Shift DERECHO quedaba apretado en el otro equipo y todo
+    salía en mayúscula. (Windows avisa "Shift derecho" al apretarlo pero
+    "Shift izquierdo" al soltarlo; lo mismo con Ctrl y Alt.) Ahora se suelta
+    siempre el mismo que se apretó.
+  - Bloq Mayús, Bloq Num y Bloq Despl: en vez de mandar la tecla, se manda
+    cómo quedaron las luces de tu teclado y el otro equipo se iguala. Así
+    nunca quedan al revés (al conectar, al volver a la ventana y cada vez
+    que las tocás). Con un equipo que tiene una versión anterior, funciona
+    como antes.
+  - La tecla Fn de las notebooks ya no se manda.
+  - Prueba nueva en un Windows real apretando las teclas de verdad.
+
 2.9.2  (diciembre 2026) - Ventana de archivos siempre a la vista
   - La ventana "Transferencia de archivos" queda atada al visor: siempre
     encima de él (también en pantalla completa) y se minimiza junto con él,
