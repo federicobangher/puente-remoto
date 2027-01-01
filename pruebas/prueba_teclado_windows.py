@@ -3,6 +3,7 @@ ventana de tkinter con el mismo teclado que usa el visor.
 Herramienta creada por Federico Bangher"""
 import ctypes
 import os
+import queue
 import sys
 import threading
 import time
@@ -78,12 +79,25 @@ def tocar(*vks):
     esperar()
 
 
+_pedidos = queue.Queue()
+
+
+def _trabajador():
+    while True:
+        funcion, res, listo = _pedidos.get()
+        res.append(funcion())
+        listo.set()
+
+
+threading.Thread(target=_trabajador, daemon=True).start()
+
+
 def en_otro_hilo(funcion):
-    """Como el equipo controlado: la entrada se maneja desde un hilo sin ventana."""
-    res = []
-    h = threading.Thread(target=lambda: res.append(funcion()))
-    h.start()
-    while h.is_alive():
+    """Como el equipo controlado: la entrada se maneja SIEMPRE desde el mismo hilo,
+    que no tiene ventana (el de recepción)."""
+    res, listo = [], threading.Event()
+    _pedidos.put((funcion, res, listo))
+    while not listo.is_set():
         r.update()
         time.sleep(0.01)
     return res[0] if res else None
@@ -114,13 +128,24 @@ def igualar(deseado):
             ent.tecla(vk, False)
 
 
-en_otro_hilo(lambda: igualar({"mayus": not igualadas[-1]["mayus"]}))
-esperar()
-ok(plataforma.estado_bloqueos()["mayus"] == (not igualadas[-1]["mayus"]),
-   "el equipo controlado puede prender y apagar Bloq Mayús para igualar")
-en_otro_hilo(lambda: igualar({"mayus": not igualadas[-1]["mayus"]}))
-ok(en_otro_hilo(lambda: ent.bloqueo(0x14)) == (not igualadas[-1]["mayus"]),
-   "igualar dos veces lo mismo no cambia nada")
+# varias vueltas, cambiando la luz también desde "afuera" entre una y otra:
+# el hilo de siempre tiene que leer bien el estado cada vez (no uno viejo)
+bien = True
+for vuelta in range(6):
+    if vuelta % 2:
+        tocar(0x14)                                  # alguien la cambia en el equipo
+    actual = plataforma.estado_bloqueos()["mayus"]
+    leido = en_otro_hilo(lambda: ent.bloqueo(0x14))
+    objetivo = not actual
+    en_otro_hilo(lambda: igualar({"mayus": objetivo}))
+    esperar()
+    queda = plataforma.estado_bloqueos()["mayus"]
+    en_otro_hilo(lambda: igualar({"mayus": objetivo}))   # lo mismo otra vez: no cambia nada
+    esperar()
+    otra = plataforma.estado_bloqueos()["mayus"]
+    print(f"    vuelta {vuelta}: luz={actual} leída={leido} objetivo={objetivo} quedó={queda} repetido={otra}")
+    bien = bien and leido == actual and queda == objetivo and otra == objetivo
+ok(bien, "el equipo controlado lee bien la luz y la prende o apaga para igualar, una y otra vez")
 
 print("Bloq Num")
 antes = plataforma.estado_bloqueos()["num"]
