@@ -1,6 +1,5 @@
 """Diagnóstico: qué eventos da tkinter en Windows para Bloq Mayús, Bloq Num, Shift, etc."""
 import ctypes, sys, time, tkinter as tk
-from ctypes import wintypes
 sys.path.insert(0, "app")
 from puente import plataforma
 u = ctypes.windll.user32
@@ -13,6 +12,7 @@ for _ in range(20): r.update(); time.sleep(0.05)
 r.focus_force(); r.update()
 def estado(vk): return u.GetKeyState(vk) & 1
 def tocar(nombre, vks, mantener=0.0):
+    print("->", nombre, flush=True)
     ev.clear()
     for vk in vks: ent.tecla(vk, True)
     t = time.monotonic()
@@ -26,6 +26,6 @@ tocar("Bloq Mayus mantenida 1s", [0x14], 1.0); tocar("Bloq Mayus otra vez", [0x1
 tocar("Bloq Num", [0x90]); tocar("Bloq Num otra vez", [0x90])
 tocar("Shift izq (0x10)", [0x10]); tocar("Shift izq (0xA0)", [0xA0]); tocar("Shift der (0xA1)", [0xA1])
 tocar("Shift der mantenida 1s", [0xA1], 1.0)
-tocar("Shift + a", [0x10, 0x41]); tocar("Ctrl der", [0xA3]); tocar("Alt izq", [0x12])
+tocar("Shift + a", [0x10, 0x41]); tocar("Ctrl der", [0xA3])
 tocar("Bloq Despl", [0x91]); tocar("Bloq Despl otra vez", [0x91])
 tocar("vk 0xFF (Fn en notebooks)", [0xFF])

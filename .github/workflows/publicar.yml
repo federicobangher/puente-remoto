@@ -176,6 +176,7 @@ jobs:
 
       - name: Diagnóstico de teclas (Bloq Mayús, Bloq Num, Shift)
         continue-on-error: true
+        timeout-minutes: 3
         run: python -u pruebas/diagnostico_teclas.py
 
       # El cartel "Controlado por" se ve en el equipo pero no en la imagen que recibe el otro
